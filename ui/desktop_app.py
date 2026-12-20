@@ -124,7 +124,22 @@ def focus_existing_app_window(title: str = "PrivateTranslator") -> bool:
         if matched_hwnd:
             if user32.IsIconic(matched_hwnd):
                 user32.ShowWindow(matched_hwnd, 9)  # SW_RESTORE
-            user32.SetForegroundWindow(matched_hwnd)
+            focused = bool(user32.SetForegroundWindow(matched_hwnd))
+            if not focused:
+                try:
+                    class _FLASHWINFO(ctypes.Structure):
+                        _fields_ = [
+                            ("cbSize", ctypes.c_uint),
+                            ("hwnd", ctypes.c_void_p),
+                            ("dwFlags", ctypes.c_uint),
+                            ("uCount", ctypes.c_uint),
+                            ("dwTimeout", ctypes.c_uint),
+                        ]
+
+                    fwi = _FLASHWINFO(ctypes.sizeof(_FLASHWINFO), matched_hwnd, 0x00000003 | 0x0000000C, 3, 0)
+                    user32.FlashWindowEx(ctypes.byref(fwi))
+                except Exception:
+                    pass
             return True
     except Exception as exc:
         logger.debug("focus_existing_app_window warning: %r", exc)
@@ -203,7 +218,12 @@ def get_autostart_enabled() -> bool:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_READ) as key:
             value, _ = winreg.QueryValueEx(key, RUN_REG_VALUE)
-            return isinstance(value, str) and bool(value.strip())
+            if not isinstance(value, str) or not value.strip():
+                return False
+            norm_val = value.lower().replace("/", "\\")
+            exe_str = str(get_launcher_exe_path()).lower().replace("/", "\\")
+            main_str = str(PROJECT_ROOT / "main.py").lower().replace("/", "\\")
+            return (exe_str in norm_val) or (main_str in norm_val)
     except FileNotFoundError:
         return False
     except OSError as exc:

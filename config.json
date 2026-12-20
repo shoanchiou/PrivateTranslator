@@ -53,6 +53,7 @@
     "timeout_sec": 15.0,
     "opencc_config": "s2twp",
     "keep_alive": "10m",
+    "allow_insecure_local_remote": false,
     "live_profile": "local_sakura",
     "quality_profile": "local_galtransl",
     "profiles": [
@@ -111,15 +112,19 @@
     ]
   },
   "overlay": {
-    "font_size": 24,
-    "opacity": 0.86,
+    "font_size": 14,
+    "opacity": 0.35,
     "show_original": true,
     "theme": "yellow_white",
     "auto_hide_toolbar": true,
-    "pinned_toolbar": false,
+    "pinned_toolbar": true,
     "width": 819,
     "height": 198,
-    "x": 764,
-    "y": 586
+    "x": 37,
+    "y": 186,
+    "original_first": true,
+    "style": "card",
+    "max_lines": 8,
+    "font_family": "Microsoft JhengHei UI"
   }
 }

@@ -93,12 +93,17 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
   const status = polling("/v1/live/status", 400, onStatus);
   const health = polling("/health", 5000, onHealth);
 
-  async function control(action) {
+  async function control(action, body) {
     if (!active) throw new Error("尚未連線至本機內核");
     // Stop must reach the server while start is still warming up.
     const version = ++revision;
     try {
-      const live = await request("/v1/live/" + action, "POST");
+      const live = body !== undefined
+        ? await requestJson("/v1/live/" + action, { method: "POST", body, timeoutMs: 30000 })
+        : await request("/v1/live/" + action, "POST");
+      if (typeof live?.running !== "boolean" || typeof live.starting !== "boolean") {
+        throw new Error("內核回應格式錯誤");
+      }
       if (version !== revision) throw new Error("操作已被取代");
       update("api", "online");
       onStatus(live);
@@ -269,9 +274,12 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
     connect,
     disconnect,
     retry,
-    start: () => control("start"),
+    start: opts => control("start", opts),
     stop: () => control("stop"),
     showOverlay: () => requestJson("/v1/overlay/show", { method: "POST", timeoutMs: 4000 }),
+    getTelemetry: () => requestJson("/v1/telemetry", { method: "GET", timeoutMs: 3000 }),
+    getOverlayPrefs: () => requestJson("/v1/overlay/prefs", { method: "GET", timeoutMs: 4000 }),
+    saveOverlayPrefs: payload => requestJson("/v1/overlay/prefs", { method: "PUT", body: payload, timeoutMs: 6000 }),
     setLiveEngine: engine => requestJson("/v1/live/engine", { method: "POST", body: { engine }, timeoutMs: 8000 }),
     getProviders: fetchProviders,
     saveProviders: async payload => {
@@ -305,6 +313,8 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
       const qs = new URLSearchParams({ offset: String(offset), limit: String(limit) });
       return requestJson("/v1/jobs/" + encodeURIComponent(id) + "/items?" + qs.toString(), { method: "GET", timeoutMs: 8000 });
     },
-    cancelJob: id => requestJson("/v1/jobs/" + encodeURIComponent(id) + "/cancel", { method: "POST", timeoutMs: 8000 })
+    cancelJob: id => requestJson("/v1/jobs/" + encodeURIComponent(id) + "/cancel", { method: "POST", timeoutMs: 8000 }),
+    cancelAllJobs: () => requestJson("/v1/jobs/cancel-all", { method: "POST", timeoutMs: 8000 }),
+    openJobFolder: id => requestJson("/v1/jobs/" + encodeURIComponent(id) + "/open-folder", { method: "POST", timeoutMs: 6000 })
   };
 };

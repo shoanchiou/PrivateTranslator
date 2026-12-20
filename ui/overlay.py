@@ -10,18 +10,23 @@ Visual design:
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
+import os
+import sys
 import threading
 
 import httpx
 import websockets
 from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLayout,
+    QMenu,
     QProgressBar,
     QPushButton,
     QSizeGrip,
@@ -50,6 +55,47 @@ THEMES: dict[str, dict[str, str]] = {
     },
 }
 THEME_ORDER = ("yellow_white", "cyan_yellow")
+VALID_STYLES = ("card", "cinema")
+MAX_LINE_CHOICES = (1, 2, 4, 8)
+FONT_CHOICES: list[tuple[str, str]] = [
+    ("微軟正黑體", "Microsoft JhengHei UI"),
+    ("思源黑體 / Noto Sans TC", "Noto Sans TC"),
+    ("標楷體", "DFKai-SB"),
+    ("Segoe UI", "Segoe UI"),
+]
+VALID_FONT_FAMILIES = frozenset(fam for _label, fam in FONT_CHOICES)
+
+
+def _apply_win32_click_through(hwnd: int, enabled: bool) -> bool:
+    """Toggle Win32 WS_EX_TRANSPARENT so mouse clicks pass cleanly through the overlay."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
+        SWP_FLAGS = 0x0027  # SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED
+
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        get_long.restype = ctypes.c_ssize_t
+        set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+        set_long.restype = ctypes.c_ssize_t
+
+        ex_style = int(get_long(ctypes.c_void_p(hwnd), GWL_EXSTYLE))
+        if enabled:
+            new_style = ex_style | WS_EX_LAYERED | WS_EX_TRANSPARENT
+        else:
+            new_style = (ex_style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
+        set_long(ctypes.c_void_p(hwnd), GWL_EXSTYLE, new_style)
+        user32.SetWindowPos(ctypes.c_void_p(hwnd), 0, 0, 0, 0, 0, SWP_FLAGS)
+        return True
+    except Exception:
+        return False
 
 
 class _LevelBar(QProgressBar):
@@ -73,6 +119,58 @@ class _LevelBar(QProgressBar):
                 f"QProgressBar {{ background: rgba(255,255,255,0.16); border: none; border-radius: 4px; }}"
                 f"QProgressBar::chunk {{ background: {color}; border-radius: 4px; }}"
             )
+
+
+def _build_pin_icon(color: str = "#E2E8F0") -> QIcon:
+    """Crisp angled pushpin vector icon (pinhead + waist + collar + needle)."""
+    pm = QPixmap(32, 32)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.translate(16.0, 16.0)
+    p.rotate(40.0)
+    col = QColor(color)
+    # Pinhead + collar body
+    body = QPainterPath()
+    body.addRoundedRect(QRectF(-5.5, -11.5, 11.0, 3.6), 1.6, 1.6)
+    body.addRect(QRectF(-3.2, -8.2, 6.4, 7.6))
+    body.addRoundedRect(QRectF(-7.2, -1.0, 14.4, 3.4), 1.5, 1.5)
+    p.fillPath(body, col)
+    # Needle tip
+    p.setPen(QPen(col, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawLine(0, 2, 0, 11)
+    p.end()
+    return QIcon(pm)
+
+
+def _build_lock_icon(locked: bool, color: str = "#E2E8F0") -> QIcon:
+    """Crisp padlock vector icon (closed when click-through locked, open when unlocked)."""
+    pm = QPixmap(32, 32)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    col = QColor(color)
+    # Shackle
+    p.setPen(QPen(col, 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    if locked:
+        p.drawArc(QRectF(10.0, 4.5, 12.0, 13.0), 0, 180 * 16)
+        p.drawLine(10, 11, 10, 14)
+        p.drawLine(22, 11, 22, 14)
+    else:
+        p.drawArc(QRectF(12.0, 3.5, 12.0, 12.0), 0, 180 * 16)
+        p.drawLine(24, 9.5, 24, 14)
+    # Padlock body
+    body = QPainterPath()
+    body.addRoundedRect(QRectF(6.5, 13.5, 19.0, 14.0), 3.0, 3.0)
+    p.fillPath(body, col)
+    # Keyhole
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#1E293B"))
+    p.drawEllipse(QRectF(14.0, 17.5, 4.0, 4.0))
+    p.drawRect(QRectF(15.2, 20.5, 1.6, 3.6))
+    p.end()
+    return QIcon(pm)
 
 
 def _make_tool_btn(text: str, tip: str, width: int | None = None) -> QPushButton:
@@ -110,6 +208,10 @@ class _CaptionCanvas(QWidget):
         self._font_size = 24
         self._show_original = True
         self._theme_key = "yellow_white"
+        self._style = "card"
+        self._original_first = True
+        self._max_lines = 8
+        self._font_family = "Microsoft JhengHei UI"
         self._placeholder = "點擊「開始」聆聽系統聲音並顯示台灣繁中即時字幕"
 
     def minimumSizeHint(self) -> QSize:
@@ -118,10 +220,27 @@ class _CaptionCanvas(QWidget):
     def sizeHint(self) -> QSize:
         return QSize(0, 120)
 
-    def set_config(self, font_size: int, show_original: bool, theme_key: str) -> None:
+    def set_config(
+        self,
+        font_size: int,
+        show_original: bool,
+        theme_key: str,
+        style: str | None = None,
+        original_first: bool | None = None,
+        max_lines: int | None = None,
+        font_family: str | None = None,
+    ) -> None:
         self._font_size = font_size
         self._show_original = bool(show_original)
         self._theme_key = theme_key if theme_key in THEMES else "yellow_white"
+        if style in VALID_STYLES:
+            self._style = style
+        if original_first is not None:
+            self._original_first = bool(original_first)
+        if max_lines is not None:
+            self._max_lines = max(1, min(8, int(max_lines)))
+        if font_family and isinstance(font_family, str):
+            self._font_family = font_family
         self.update()
 
     def set_placeholder(self, text: str) -> None:
@@ -132,12 +251,12 @@ class _CaptionCanvas(QWidget):
         self._entries = list(entries)
         self.update()
 
-    @staticmethod
-    def _fonts(base_size: int) -> tuple[QFont, QFont]:
+    def _fonts(self, base_size: int) -> tuple[QFont, QFont]:
         ja_size = max(10, int(round(base_size * 0.62)))
-        ja_font = QFont("Yu Gothic UI", ja_size)
+        ja_family = "Yu Gothic UI" if self._font_family == "Microsoft JhengHei UI" else self._font_family
+        ja_font = QFont(ja_family, ja_size)
         ja_font.setWeight(QFont.Weight.DemiBold)
-        zh_font = QFont("Microsoft JhengHei UI", base_size)
+        zh_font = QFont(self._font_family, base_size)
         zh_font.setBold(True)
         return ja_font, zh_font
 
@@ -175,6 +294,30 @@ class _CaptionCanvas(QWidget):
         painter.setPen(color)
         painter.drawText(rect, flags, text)
 
+    def _draw_outlined_text(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        text: str,
+        font: QFont,
+        color: QColor,
+        align: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignHCenter,
+    ) -> None:
+        painter.setFont(font)
+        flags = int(Qt.TextFlag.TextWordWrap | align | Qt.AlignmentFlag.AlignTop)
+        alpha_factor = color.alphaF()
+        outline_color = QColor(0, 0, 0, int(round(240 * alpha_factor)))
+        painter.setPen(outline_color)
+        for dx, dy in (
+            (-1.8, 0.0), (1.8, 0.0), (0.0, -1.8), (0.0, 1.8),
+            (-1.3, -1.3), (1.3, -1.3), (-1.3, 1.3), (1.3, 1.3),
+        ):
+            painter.drawText(rect.translated(dx, dy), flags, text)
+        painter.setPen(QColor(0, 0, 0, int(round(190 * alpha_factor))))
+        painter.drawText(rect.translated(0.0, 2.4), flags, text)
+        painter.setPen(color)
+        painter.drawText(rect, flags, text)
+
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -186,19 +329,22 @@ class _CaptionCanvas(QWidget):
             return
 
         theme = THEMES.get(self._theme_key, THEMES["yellow_white"])
-        pad_x = 4
-        bar_w = 4
-        bar_gap = 10
+        is_cinema = self._style == "cinema"
+        pad_x = 8 if is_cinema else 4
+        bar_w = 0 if is_cinema else 4
+        bar_gap = 0 if is_cinema else 10
         text_w = max(100, w - pad_x * 2 - bar_w - bar_gap)
         avail_h = max(20, h - 8)
 
-        if not self._entries:
+        visible_entries = self._entries[-self._max_lines :] if self._entries else []
+        if not visible_entries:
             _ja_f, zh_f = self._fonts(max(13, min(self._font_size - 2, 22)))
             zh_col = QColor(theme["zh_color"])
-            zh_col.setAlphaF(0.86)
+            zh_col.setAlphaF(0.88 if is_cinema else 0.86)
             box_h = self._text_rect(zh_f, self._placeholder, max(120, w - 16))
             y = max(4.0, (h - box_h) / 2.0)
-            self._draw_shadowed_text(
+            draw_fn = self._draw_outlined_text if is_cinema else self._draw_shadowed_text
+            draw_fn(
                 painter,
                 QRectF(8.0, y, w - 16.0, box_h + 4.0),
                 self._placeholder,
@@ -208,7 +354,7 @@ class _CaptionCanvas(QWidget):
             )
             return
 
-        entry_gap = 9
+        entry_gap = 8 if is_cinema else 9
         line_gap = 3
 
         def _measure_entry(entry: dict, ja_f: QFont, zh_f: QFont) -> tuple[str, str, int, int, int]:
@@ -227,21 +373,21 @@ class _CaptionCanvas(QWidget):
             return ja_txt, zh_txt, ja_h, zh_h, total
 
         ja_font, zh_font = self._fonts(self._font_size)
-        measured_newest = _measure_entry(self._entries[-1], ja_font, zh_font)
+        measured_newest = _measure_entry(visible_entries[-1], ja_font, zh_font)
 
         # If the newest entry alone exceeds available height, gracefully shrink down to 12pt so nothing clips.
         if measured_newest[4] > avail_h:
             for sz in range(self._font_size - 1, 11, -1):
                 jf, zf = self._fonts(sz)
-                m = _measure_entry(self._entries[-1], jf, zf)
+                m = _measure_entry(visible_entries[-1], jf, zf)
                 ja_font, zh_font, measured_newest = jf, zf, m
                 if m[4] <= avail_h:
                     break
 
         # Pack newest -> oldest upward while entries fit inside canvas height.
-        packed: list[tuple[dict, tuple[str, str, int, int, int]]] = [(self._entries[-1], measured_newest)]
+        packed: list[tuple[dict, tuple[str, str, int, int, int]]] = [(visible_entries[-1], measured_newest)]
         used_h = measured_newest[4]
-        for entry in reversed(self._entries[:-1]):
+        for entry in reversed(visible_entries[:-1]):
             m = _measure_entry(entry, ja_font, zh_font)
             needed = m[4] + entry_gap
             if used_h + needed <= avail_h:
@@ -251,55 +397,62 @@ class _CaptionCanvas(QWidget):
                 break
         packed.reverse()
 
-        y = max(4.0, (h - used_h) / 2.0)
+        y = max(4.0, (h - used_h - 6.0) if is_cinema else (h - used_h) / 2.0)
         count = len(packed)
         for idx, (entry, (ja_txt, zh_txt, ja_h, zh_h, _entry_h)) in enumerate(packed):
             is_newest = idx == count - 1
             is_draft = entry.get("state") == "draft" and not str(entry.get("zh_tw") or "").strip()
             opacity = 1.0 if is_newest else max(0.46, 0.72 - (count - 2 - idx) * 0.12)
 
-            if idx > 0:
+            if idx > 0 and not is_cinema:
                 sep_y = y - entry_gap / 2.0
                 painter.setPen(QPen(QColor(255, 255, 255, 30), 1))
                 painter.drawLine(int(pad_x), int(sep_y), int(w - pad_x), int(sep_y))
 
             text_x = float(pad_x + bar_w + bar_gap)
-
+            segments: list[tuple[str, str, int, QFont, str, str, float, float]] = []
             if ja_txt and ja_h > 0:
-                ja_bar = QColor(theme["ja_bar"])
-                ja_bar.setAlphaF(opacity)
-                bar_path = QPainterPath()
-                bar_path.addRoundedRect(QRectF(pad_x, y + 2.0, bar_w, max(6.0, ja_h - 4.0)), 2.0, 2.0)
-                painter.fillPath(bar_path, ja_bar)
-
-                ja_col = QColor(theme["ja_color"])
-                ja_col.setAlphaF(opacity)
-                self._draw_shadowed_text(
-                    painter,
-                    QRectF(text_x, y, float(text_w), float(ja_h + 2)),
-                    ja_txt,
-                    ja_font,
-                    ja_col,
-                )
-                y += ja_h + (line_gap if zh_h > 0 else 0)
-
+                segments.append(("ja", ja_txt, ja_h, ja_font, theme["ja_color"], theme["ja_bar"], opacity, opacity))
             if zh_txt and zh_h > 0:
-                zh_bar = QColor(theme["zh_bar"])
-                zh_bar.setAlphaF(opacity * (0.55 if is_draft else 1.0))
-                bar_path = QPainterPath()
-                bar_path.addRoundedRect(QRectF(pad_x, y + 3.0, bar_w, max(8.0, zh_h - 6.0)), 2.0, 2.0)
-                painter.fillPath(bar_path, zh_bar)
+                zh_bar_op = opacity * (0.55 if is_draft else 1.0)
+                zh_txt_op = opacity * (0.60 if is_draft else 1.0)
+                segments.append(("zh", zh_txt, zh_h, zh_font, theme["zh_color"], theme["zh_bar"], zh_txt_op, zh_bar_op))
+            if not self._original_first:
+                segments.reverse()
 
-                zh_col = QColor(theme["zh_color"])
-                zh_col.setAlphaF(opacity * (0.60 if is_draft else 1.0))
-                self._draw_shadowed_text(
-                    painter,
-                    QRectF(text_x, y, float(text_w), float(zh_h + 2)),
-                    zh_txt,
-                    zh_font,
-                    zh_col,
-                )
-                y += zh_h
+            for s_idx, (_kind, txt, seg_h, seg_font, txt_hex, bar_hex, txt_op, bar_op) in enumerate(segments):
+                if not is_cinema:
+                    bar_col = QColor(bar_hex)
+                    bar_col.setAlphaF(bar_op)
+                    bar_path = QPainterPath()
+                    bar_pad = 2.0 if _kind == "ja" else 3.0
+                    bar_path.addRoundedRect(
+                        QRectF(pad_x, y + bar_pad, bar_w, max(6.0, seg_h - bar_pad * 2)),
+                        2.0,
+                        2.0,
+                    )
+                    painter.fillPath(bar_path, bar_col)
+
+                col = QColor(txt_hex)
+                col.setAlphaF(txt_op)
+                if is_cinema:
+                    self._draw_outlined_text(
+                        painter,
+                        QRectF(text_x, y, float(text_w), float(seg_h + 2)),
+                        txt,
+                        seg_font,
+                        col,
+                        align=Qt.AlignmentFlag.AlignHCenter,
+                    )
+                else:
+                    self._draw_shadowed_text(
+                        painter,
+                        QRectF(text_x, y, float(text_w), float(seg_h + 2)),
+                        txt,
+                        seg_font,
+                        col,
+                    )
+                y += seg_h + (line_gap if s_idx == 0 and len(segments) > 1 else 0)
 
             y += entry_gap
 
@@ -314,6 +467,7 @@ class SubtitleOverlay(QWidget):
     action_finished = Signal()
     visibility_changed = Signal(bool)
     hidden_by_user = Signal()
+    click_through_changed = Signal(bool)
 
     def __init__(self, host: str = "127.0.0.1", port: int = 18765) -> None:
         super().__init__()
@@ -325,12 +479,24 @@ class SubtitleOverlay(QWidget):
         cfg = load_config()
         ov = cfg.get("overlay", {})
         self._font_size = max(14, min(44, int(ov.get("font_size", 24))))
-        self._opacity = max(0.35, min(0.98, float(ov.get("opacity", 0.86))))
+        self._opacity = max(0.0, min(0.98, float(ov.get("opacity", 0.86))))
         self._show_original = bool(ov.get("show_original", True))
+        self._original_first = bool(ov.get("original_first", True))
+        raw_style = str(ov.get("style", "card"))
+        self._style = raw_style if raw_style in VALID_STYLES else "card"
+        try:
+            raw_max = int(ov.get("max_lines", 8))
+        except (TypeError, ValueError):
+            raw_max = 8
+        self._max_lines = max(1, min(8, raw_max))
+        raw_font = str(ov.get("font_family", "Microsoft JhengHei UI"))
+        self._font_family = raw_font if raw_font in VALID_FONT_FAMILIES else "Microsoft JhengHei UI"
         raw_theme = str(ov.get("theme", "yellow_white"))
         self._theme = raw_theme if raw_theme in THEMES else "yellow_white"
         self._auto_hide_toolbar = bool(ov.get("auto_hide_toolbar", True))
         self._pinned_toolbar = bool(ov.get("pinned_toolbar", False))
+        self._click_through = False
+        self._gear_menu: QMenu | None = None
 
         self._entries: list[dict] = []
         self._max_entries = 8
@@ -387,10 +553,28 @@ class SubtitleOverlay(QWidget):
         if isinstance(x, int) and isinstance(y, int):
             self.move(x, y)
         else:
-            screen = self.screen()
+            screen = self.screen() or QApplication.primaryScreen()
             if screen is not None:
                 geo = screen.availableGeometry()
                 self.move(geo.x() + (geo.width() - w) // 2, geo.y() + geo.height() - h - 48)
+        self._clamp_to_screen()
+
+    def _clamp_to_screen(self) -> None:
+        """Keep the overlay (including right-side lock/pin/close buttons) strictly inside the screen."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        max_w = max(460, geo.width() - 24)
+        max_h = max(120, geo.height() - 48)
+        w = min(max(460, self.width()), max_w)
+        h = min(max(120, self.height()), max_h)
+        if w != self.width() or h != self.height():
+            self.resize(w, h)
+        x = max(geo.x(), min(self.x(), geo.x() + geo.width() - w))
+        y = max(geo.y(), min(self.y(), geo.y() + geo.height() - h))
+        if x != self.x() or y != self.y():
+            self.move(x, y)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -438,6 +622,13 @@ class SubtitleOverlay(QWidget):
         self._theme_btn.clicked.connect(self._cycle_theme)
         bar.addWidget(self._theme_btn)
 
+        self._style_btn = _make_tool_btn(
+            "電影" if self._style == "cinema" else "卡片",
+            "切換字幕樣式（卡片色條 ↔ 電影無底框）",
+        )
+        self._style_btn.clicked.connect(self._toggle_style)
+        bar.addWidget(self._style_btn)
+
         self._orig_btn = _make_tool_btn("原文", "顯示 / 隱藏日文原文")
         self._orig_btn.setCheckable(True)
         self._orig_btn.setChecked(self._show_original)
@@ -452,15 +643,21 @@ class SubtitleOverlay(QWidget):
         btn_font_up.clicked.connect(lambda: self._adjust_font(+2))
         bar.addWidget(btn_font_up)
 
-        btn_op_down = _make_tool_btn("淡", "降低背景不透明度", 28)
-        btn_op_down.clicked.connect(lambda: self._adjust_opacity(-0.08))
-        bar.addWidget(btn_op_down)
+        self._gear_btn = _make_tool_btn("⚙", "字幕外觀細調（字體、順序、句數、透明度）", 28)
+        self._gear_btn.clicked.connect(self._open_gear_menu)
+        bar.addWidget(self._gear_btn)
 
-        btn_op_up = _make_tool_btn("濃", "提高背景不透明度", 28)
-        btn_op_up.clicked.connect(lambda: self._adjust_opacity(+0.08))
-        bar.addWidget(btn_op_up)
+        self._lock_btn = _make_tool_btn("", "鎖定字幕（開啟滑鼠穿透，滑鼠可穿透浮窗點選底層視窗；從右下角系統匣右鍵解鎖）", 30)
+        self._lock_btn.setIcon(_build_lock_icon(self._click_through))
+        self._lock_btn.setIconSize(QSize(15, 15))
+        self._lock_btn.setCheckable(True)
+        self._lock_btn.setChecked(self._click_through)
+        self._lock_btn.toggled.connect(lambda checked: self.set_click_through(checked))
+        bar.addWidget(self._lock_btn)
 
-        self._pin_btn = _make_tool_btn("釘", "固定工具列（停用滑鼠離開自動隱藏）", 28)
+        self._pin_btn = _make_tool_btn("", "固定工具列（停用滑鼠離開自動隱藏）", 30)
+        self._pin_btn.setIcon(_build_pin_icon())
+        self._pin_btn.setIconSize(QSize(15, 15))
         self._pin_btn.setCheckable(True)
         self._pin_btn.setChecked(self._pinned_toolbar)
         self._pin_btn.toggled.connect(self._on_toggle_pin)
@@ -495,25 +692,35 @@ class SubtitleOverlay(QWidget):
             self._grip.raise_()
 
     def _show_toolbar(self) -> None:
+        if self._click_through:
+            return
         self._hide_timer.stop()
         if hasattr(self, "_toolbar_wrap") and not self._toolbar_wrap.isVisible():
             self._toolbar_wrap.show()
+            self.update()
 
     def _maybe_auto_hide_toolbar(self) -> None:
+        if self._click_through:
+            if hasattr(self, "_toolbar_wrap"):
+                self._toolbar_wrap.hide()
+            return
         if not self._auto_hide_toolbar or self._pinned_toolbar:
             return
         if self._starting or self._busy or self._last_error or not self._entries:
             return
         if not self.underMouse() and hasattr(self, "_toolbar_wrap"):
             self._toolbar_wrap.hide()
+            self.update()
 
     def enterEvent(self, event) -> None:
-        self._show_toolbar()
+        if not self._click_through:
+            self._show_toolbar()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         if self._auto_hide_toolbar and not self._pinned_toolbar:
             self._hide_timer.start()
+        self.update()
         super().leaveEvent(event)
 
     def resizeEvent(self, event) -> None:
@@ -525,6 +732,11 @@ class SubtitleOverlay(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._position_grip()
+        if self._click_through:
+            try:
+                _apply_win32_click_through(int(self.winId()), True)
+            except Exception:
+                pass
         self.visibility_changed.emit(True)
 
     def hideEvent(self, event) -> None:
@@ -532,6 +744,7 @@ class SubtitleOverlay(QWidget):
         self.visibility_changed.emit(False)
 
     def show_and_raise(self) -> None:
+        self._clamp_to_screen()
         self._show_toolbar()
         self.showNormal()
         self.raise_()
@@ -542,9 +755,27 @@ class SubtitleOverlay(QWidget):
         self.close()
 
     def paintEvent(self, event) -> None:
+        toolbar_visible = hasattr(self, "_toolbar_wrap") and self._toolbar_wrap.isVisible()
+        if self._click_through:
+            if self._style == "cinema" or self._opacity <= 0.01:
+                return
+        elif (self._style == "cinema" and not toolbar_visible) or self._opacity <= 0.01:
+            if not (self.underMouse() or toolbar_visible):
+                return
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            path = QPainterPath()
+            rect = self.rect().adjusted(1, 1, -1, -1)
+            path.addRoundedRect(rect, 12, 12)
+            painter.fillPath(path, QColor(15, 17, 23, 86))
+            painter.setPen(QPen(QColor(255, 255, 255, 44), 1))
+            painter.drawPath(path)
+            return
+
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        alpha = int(round(self._opacity * 255))
+        eff_opacity = 0.55 if (self._style == "cinema" and self._opacity <= 0.01) else self._opacity
+        alpha = int(round(eff_opacity * 255))
         path = QPainterPath()
         rect = self.rect().adjusted(1, 1, -1, -1)
         path.addRoundedRect(rect, 12, 12)
@@ -555,9 +786,169 @@ class SubtitleOverlay(QWidget):
     def _apply_styles(self) -> None:
         if hasattr(self, "_theme_btn"):
             self._theme_btn.setText(THEMES[self._theme]["label"])
+        if hasattr(self, "_style_btn"):
+            self._style_btn.setText("電影" if self._style == "cinema" else "卡片")
+        if hasattr(self, "_orig_btn"):
+            blocked = self._orig_btn.blockSignals(True)
+            self._orig_btn.setChecked(self._show_original)
+            self._orig_btn.blockSignals(blocked)
         if hasattr(self, "_canvas"):
-            self._canvas.set_config(self._font_size, self._show_original, self._theme)
+            self._canvas.set_config(
+                self._font_size,
+                self._show_original,
+                self._theme,
+                style=self._style,
+                original_first=self._original_first,
+                max_lines=self._max_lines,
+                font_family=self._font_family,
+            )
         self.update()
+
+    def set_click_through(self, enabled: bool) -> bool:
+        target = bool(enabled)
+        changed = target != self._click_through
+        self._click_through = target
+        if hasattr(self, "_lock_btn"):
+            blocked = self._lock_btn.blockSignals(True)
+            self._lock_btn.setChecked(self._click_through)
+            self._lock_btn.setIcon(_build_lock_icon(self._click_through))
+            self._lock_btn.blockSignals(blocked)
+        if self._click_through:
+            self._hide_timer.stop()
+            if hasattr(self, "_toolbar_wrap"):
+                self._toolbar_wrap.hide()
+            if hasattr(self, "_grip"):
+                self._grip.hide()
+        else:
+            if hasattr(self, "_grip"):
+                self._grip.show()
+            self._show_toolbar()
+        try:
+            _apply_win32_click_through(int(self.winId()), self._click_through)
+        except Exception:
+            pass
+        if self._click_through:
+            QTimer.singleShot(0, self._reapply_click_through_if_locked)
+        self.update()
+        if changed:
+            self.click_through_changed.emit(self._click_through)
+        return self._click_through
+
+    def _reapply_click_through_if_locked(self) -> None:
+        if self._click_through and not self._closing:
+            try:
+                _apply_win32_click_through(int(self.winId()), True)
+            except Exception:
+                pass
+
+    def get_prefs(self) -> dict:
+        return {
+            "style": self._style,
+            "theme": self._theme,
+            "font_size": int(self._font_size),
+            "opacity": round(float(self._opacity), 2),
+            "show_original": bool(self._show_original),
+            "original_first": bool(self._original_first),
+            "max_lines": int(self._max_lines),
+            "font_family": self._font_family,
+            "click_through": bool(self._click_through),
+        }
+
+    def apply_prefs(self, prefs: dict, persist: bool = True) -> dict:
+        if "style" in prefs and prefs["style"] in VALID_STYLES:
+            self._style = str(prefs["style"])
+        if "theme" in prefs and prefs["theme"] in THEMES:
+            self._theme = str(prefs["theme"])
+        if "font_size" in prefs:
+            try:
+                self._font_size = max(14, min(44, int(prefs["font_size"])))
+            except (TypeError, ValueError):
+                pass
+        if "opacity" in prefs:
+            try:
+                self._opacity = max(0.0, min(0.98, round(float(prefs["opacity"]), 2)))
+            except (TypeError, ValueError):
+                pass
+        if "show_original" in prefs and isinstance(prefs["show_original"], bool):
+            self._show_original = prefs["show_original"]
+        if "original_first" in prefs and isinstance(prefs["original_first"], bool):
+            self._original_first = prefs["original_first"]
+        if "max_lines" in prefs:
+            try:
+                self._max_lines = max(1, min(8, int(prefs["max_lines"])))
+            except (TypeError, ValueError):
+                pass
+        if "font_family" in prefs and isinstance(prefs["font_family"], str):
+            fam = prefs["font_family"].strip()
+            if fam in VALID_FONT_FAMILIES:
+                self._font_family = fam
+        self._apply_styles()
+        if "click_through" in prefs and isinstance(prefs["click_through"], bool):
+            self.set_click_through(prefs["click_through"])
+        if persist:
+            self._save_geometry_and_prefs()
+        return self.get_prefs()
+
+    def _toggle_style(self) -> None:
+        self._style = "cinema" if self._style == "card" else "card"
+        self._apply_styles()
+        self._save_geometry_and_prefs()
+
+    def _open_gear_menu(self) -> None:
+        menu = QMenu(self)
+        self._gear_menu = menu  # retain Python reference
+
+        style_menu = menu.addMenu("字幕樣式")
+        style_grp = QActionGroup(style_menu)
+        for key, label in (("card", "卡片色條"), ("cinema", "電影無底框（黑邊）")):
+            act = QAction(label, style_menu, checkable=True)
+            act.setChecked(self._style == key)
+            act.triggered.connect(lambda _c, k=key: self.apply_prefs({"style": k}))
+            style_grp.addAction(act)
+            style_menu.addAction(act)
+
+        order_menu = menu.addMenu("雙語排列順序")
+        order_grp = QActionGroup(order_menu)
+        for orig_first, label in ((True, "原文在上／譯文在下"), (False, "譯文在上／原文在下")):
+            act = QAction(label, order_menu, checkable=True)
+            act.setChecked(self._original_first == orig_first)
+            act.triggered.connect(lambda _c, v=orig_first: self.apply_prefs({"original_first": v}))
+            order_grp.addAction(act)
+            order_menu.addAction(act)
+
+        lines_menu = menu.addMenu("最大顯示句數")
+        lines_grp = QActionGroup(lines_menu)
+        for n in MAX_LINE_CHOICES:
+            act = QAction(f"{n} 句", lines_menu, checkable=True)
+            act.setChecked(self._max_lines == n)
+            act.triggered.connect(lambda _c, v=n: self.apply_prefs({"max_lines": v}))
+            lines_grp.addAction(act)
+            lines_menu.addAction(act)
+
+        font_menu = menu.addMenu("字幕字體")
+        font_grp = QActionGroup(font_menu)
+        for label, fam in FONT_CHOICES:
+            act = QAction(label, font_menu, checkable=True)
+            act.setChecked(self._font_family == fam)
+            act.triggered.connect(lambda _c, f=fam: self.apply_prefs({"font_family": f}))
+            font_grp.addAction(act)
+            font_menu.addAction(act)
+
+        op_menu = menu.addMenu("背景透明度")
+        for label, val in (("完全透明（0%）", 0.0), ("輕透（45%）", 0.45), ("適中（70%）", 0.70), ("預設（86%）", 0.86)):
+            act = QAction(label, op_menu, checkable=True)
+            act.setChecked(abs(self._opacity - val) < 0.05)
+            act.triggered.connect(lambda _c, v=val: self.apply_prefs({"opacity": v}))
+            op_menu.addAction(act)
+
+        menu.addSeparator()
+        lock_act = QAction("鎖定字幕（滑鼠穿透）", menu, checkable=True)
+        lock_act.setChecked(self._click_through)
+        lock_act.triggered.connect(lambda checked: self.set_click_through(checked))
+        menu.addAction(lock_act)
+
+        btn_pos = self._gear_btn.mapToGlobal(QPoint(0, self._gear_btn.height()))
+        menu.popup(btn_pos)
 
     def _upsert_entry(self, data: dict) -> None:
         state = data.get("state")
@@ -750,7 +1141,7 @@ class SubtitleOverlay(QWidget):
 
     def _on_toggle_original(self, checked: bool) -> None:
         self._show_original = bool(checked)
-        self._canvas.set_config(self._font_size, self._show_original, self._theme)
+        self._apply_styles()
 
     def _on_toggle_pin(self, checked: bool) -> None:
         self._pinned_toolbar = bool(checked)
@@ -767,7 +1158,7 @@ class SubtitleOverlay(QWidget):
         self._apply_styles()
 
     def _adjust_opacity(self, delta: float) -> None:
-        self._opacity = max(0.35, min(0.98, round(self._opacity + delta, 2)))
+        self._opacity = max(0.0, min(0.98, round(self._opacity + delta, 2)))
         self.update()
 
     def _poll_status_loop(self) -> None:
@@ -833,6 +1224,7 @@ class SubtitleOverlay(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:
         self._drag_pos = None
+        self._clamp_to_screen()
         event.accept()
 
     def _save_geometry_and_prefs(self) -> None:
@@ -846,6 +1238,10 @@ class SubtitleOverlay(QWidget):
                 "font_size": int(self._font_size),
                 "opacity": round(float(self._opacity), 2),
                 "show_original": bool(self._show_original),
+                "original_first": bool(self._original_first),
+                "style": self._style,
+                "max_lines": int(self._max_lines),
+                "font_family": self._font_family,
                 "theme": self._theme,
                 "auto_hide_toolbar": bool(self._auto_hide_toolbar),
                 "pinned_toolbar": bool(self._pinned_toolbar),

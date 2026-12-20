@@ -46,7 +46,7 @@ h1 svg { width:21px; height:21px; color:var(--accent) }
 #help { margin-left:10px; background:#fafbfc }
 #help:hover { background:#eff1f3; border-color:#c9ced4 }
 #help:active { background:#e3e7eb }
-main { padding:28px 0 36px }
+main { padding:28px 0 128px }
 .top { display:grid; grid-template-columns:minmax(0,2fr) minmax(320px,1fr); gap:22px }
 #preview {
   position:relative; overflow:hidden; border-radius:12px; aspect-ratio:2.1; width:100%; min-height:100%;
@@ -71,6 +71,24 @@ main { padding:28px 0 36px }
 .subtitles::before { content:""; margin-top:auto }
 #preview.real:not(:fullscreen) .subtitles { bottom:60px }
 #preview.real:not(:fullscreen) .subtitles::after { content:""; margin-bottom:auto }
+#preview { --ja-color:#fde047; --zh-color:#ffffff; --ja-bar:#facc15; --zh-bar:#38bdf8 }
+#preview.theme-cyan_yellow { --ja-color:#55ffff; --zh-color:#ffdd00; --ja-bar:#22d3ee; --zh-bar:#facc15 }
+#preview.zh-first .subtitles { flex-direction:column-reverse }
+#preview.zh-first .subtitles::before { margin-top:0; margin-bottom:auto }
+#preview.zh-first.real:not(:fullscreen) .subtitles::after { margin-bottom:0; margin-top:auto }
+#preview.style-card .subtitles { text-align:left; align-items:flex-start }
+#preview.style-card #original,#preview.style-card #translated {
+  padding-left:12px; position:relative;
+}
+#preview.style-card #original { color:var(--ja-color); border-left:4px solid var(--ja-bar) }
+#preview.style-card #translated { color:var(--zh-color); border-left:4px solid var(--zh-bar) }
+#preview.style-cinema .subtitles {
+  text-align:center; align-items:center; justify-content:flex-end; bottom:18px;
+  text-shadow:-2px 0 #000,2px 0 #000,0 -2px #000,0 2px #000,-1.5px -1.5px #000,1.5px -1.5px #000,-1.5px 1.5px #000,1.5px 1.5px #000,0 3px 6px #000c;
+}
+#preview.style-cinema #original { color:var(--ja-color) }
+#preview.style-cinema #translated { color:var(--zh-color) }
+#preview.style-cinema.real:not(:fullscreen) .subtitles::after { content:none }
 #original { font:500 max(15px,calc(var(--size)*.6))/1.5 "Yu Gothic UI","Meiryo",sans-serif; margin-bottom:6px }
 #original:empty { display:none }
 #translated { font-size:var(--size); font-weight:700; letter-spacing:.025em }
@@ -140,7 +158,48 @@ tbody tr:focus-visible { outline-offset:-3px }
 #notice { padding:9px 16px; background:#fff5ec; border:1px solid #efdaca; color:#91391d; border-radius:9px; margin-bottom:16px; font-size:14px }
 #message,#details { overflow-wrap:anywhere; white-space:pre-line }
 #retry { flex:none; background:white }
-#toast { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); background:#202327; color:white; border-radius:8px; padding:10px 18px; z-index:3 }
+#toast { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); background:#202327; color:white; border-radius:8px; padding:10px 18px; z-index:5 }
+#perfDock { position:fixed; right:18px; bottom:18px; z-index:4; font-variant-numeric:tabular-nums }
+#perfDock .perf-card {
+  width:276px; border-radius:14px; background:rgba(255,255,255,.94); backdrop-filter:blur(8px);
+  border:1px solid #dce0e4; box-shadow:0 8px 28px rgba(24,35,49,.14); padding:10px 12px 12px;
+}
+#perfDock.collapsed .perf-card { display:none }
+#perfDock:not(.collapsed) #perfPill { display:none }
+#perfPill {
+  border:1px solid #dce0e4; border-radius:999px; background:rgba(255,255,255,.95); backdrop-filter:blur(8px);
+  box-shadow:0 6px 20px rgba(24,35,49,.14); padding:6px 12px; min-height:32px; font-size:12px; font-weight:600; color:var(--ink);
+}
+#perfPill:hover { background:white; border-color:#c5cbd2 }
+.perf-head { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:4px; font-size:12px }
+.perf-title { display:flex; align-items:center; gap:6px; font-weight:600; color:var(--ink) }
+.perf-model { color:var(--muted); font-size:11px; max-width:118px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#perfToggleBtn { min-height:22px; height:22px; width:24px; padding:0; font-size:14px; color:var(--muted); border-radius:5px }
+.perf-gauges { display:grid; grid-template-columns:1fr 1fr; gap:8px }
+.perf-gauge { display:flex; flex-direction:column; align-items:center; position:relative }
+.gauge-svg { width:108px; height:64px; overflow:visible }
+.gauge-track { fill:none; stroke:#e6e9ec; stroke-width:9; stroke-linecap:round }
+.gauge-fill { fill:none; stroke:#307bd1; stroke-width:9; stroke-linecap:round; transition:stroke-dashoffset .45s cubic-bezier(.22,.8,.36,1), stroke .25s ease }
+.gauge-fill.gpu-ok { stroke:#20a674 }
+.gauge-fill.gpu-warn { stroke:#d98a2c }
+.gauge-fill.gpu-hot { stroke:#db482e }
+.gauge-needle {
+  stroke:#202327; stroke-width:2.2; stroke-linecap:round;
+  transform-origin:50px 52px; transform:rotate(-90deg);
+  transition:transform .45s cubic-bezier(.22,.8,.36,1);
+}
+.gauge-hub { fill:#202327 }
+.gauge-val { font-size:17px; font-weight:700; line-height:1.1; margin-top:-6px; color:var(--ink) }
+.gauge-unit { font-size:11px; font-weight:600; color:var(--muted); margin-top:1px }
+.gauge-sub { font-size:11px; color:var(--muted); margin-top:2px; text-align:center; white-space:nowrap }
+.cloud-pill {
+  font-size:11px; font-weight:600; padding:1px 7px; border-radius:999px;
+  background:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe; white-space:nowrap;
+}
+@media(max-width:600px) {
+  #perfDock { right:10px; bottom:10px }
+  #perfDock .perf-card { width:248px }
+}
 dialog { width:min(460px,92%); border:0; border-radius:14px; color:inherit; padding:24px; overscroll-behavior:contain }
 dialog::backdrop { background:#10182366 }
 dialog form { justify-content:end; margin-top:22px }
@@ -236,6 +295,52 @@ details.adv-box dl { margin:0; font-size:13px }
 .file-preview :is(th,td):last-child { width:auto }
 .file-preview-more { width:100%; height:34px; font-size:13px; color:var(--muted) }
 .file-err-tag { color:#b45309; font-size:12px; display:block; margin-top:2px }
+.picked-list { display:flex; flex-direction:column; gap:6px; max-height:190px; overflow:auto }
+.picked-item {
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+  padding:7px 10px; border:1px solid var(--line); border-radius:8px; background:#fafbfc; font-size:13px;
+}
+.picked-item-name { font-weight:600; overflow-wrap:anywhere; min-width:0; flex:1 }
+.picked-item button { min-height:24px; height:24px; padding:0 7px; font-size:12px; color:var(--muted) }
+.seg-group { display:inline-flex; border:1px solid #dce0e4; border-radius:7px; overflow:hidden; background:#fafbfc }
+.seg-btn { min-height:30px; height:30px; padding:0 10px; font-size:12px; border-radius:0; color:var(--muted) }
+.seg-btn[aria-pressed=true] { background:white; color:var(--accent); font-weight:600; box-shadow:inset 0 -2px var(--accent) }
+.job-grid { display:grid; gap:12px; grid-template-columns:1fr }
+.job-grid.cols-2 { grid-template-columns:repeat(2, minmax(0, 1fr)) }
+@media(max-width:760px) { .job-grid.cols-2 { grid-template-columns:1fr } }
+.job-card {
+  border:1px solid var(--line); border-radius:10px; padding:12px; background:#fcfcfd;
+  display:flex; flex-direction:column; gap:8px; min-width:0;
+}
+.job-card.expanded { grid-column:1 / -1; background:white; box-shadow:0 2px 10px #1823310a }
+.job-card-head { display:flex; align-items:flex-start; justify-content:space-between; gap:8px }
+.job-card-title { font-size:14px; font-weight:600; overflow-wrap:anywhere; min-width:0 }
+.job-badge {
+  flex:none; font-size:11px; font-weight:600; padding:2px 8px; border-radius:999px;
+  background:#eef0f2; color:#49525c; white-space:nowrap;
+}
+.job-badge[data-status=running],.job-badge[data-status=uploading] { background:#fff3ee; color:var(--accent) }
+.job-badge[data-status=queued] { background:#fef7e6; color:#a16207 }
+.job-badge[data-status=completed] { background:#ecfdf5; color:#065f46 }
+.job-badge[data-status=completed_with_errors] { background:#fff7ed; color:#c2410c }
+.job-badge[data-status=failed] { background:#fef2f2; color:#991b1b }
+.job-dl-row { display:flex; flex-wrap:wrap; gap:6px; align-items:center }
+.job-dl-btn {
+  min-height:28px; height:28px; padding:0 9px; font-size:12px; font-weight:600;
+  border:1px solid #dce0e4; border-radius:6px; background:white; color:var(--ink);
+}
+.job-dl-btn:hover:not(:disabled) { background:#eef0f2; border-color:#c4cad1 }
+.job-card-actions { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap }
+.job-chev { min-height:28px; height:28px; padding:0 9px; font-size:12px; color:#49525c; gap:4px }
+.job-chev svg { width:14px; height:14px; transition:transform .16s ease }
+.job-chev[aria-expanded=true] svg { transform:rotate(180deg) }
+.job-preview-box { border-top:1px solid var(--line); padding-top:8px; display:flex; flex-direction:column; gap:6px }
+.job-preview-scroll { max-height:360px; overflow:auto; border:1px solid var(--line); border-radius:8px }
+.job-preview-scroll table { table-layout:fixed }
+.job-preview-scroll :is(th,td):first-child { width:84px; padding-left:10px }
+.job-preview-scroll :is(th,td):last-child { width:auto }
+.style-opts { display:flex; gap:6px; flex-wrap:wrap; align-items:center }
+.style-opts select { height:32px; border:1px solid #dce0e4; border-radius:7px; padding:0 8px; background:white; font-size:13px }
 @media(max-width:900px) {
   .tr-grid,.file-grid { grid-template-columns:100% }
   .tabs { margin-left:8px; padding-left:8px }
@@ -347,7 +452,8 @@ details.adv-box dl { margin:0; font-size:13px }
     </section>
     <section class="panel controls" aria-labelledby="controlsTitle">
       <div class="row spread">
-        <h2 id="controlsTitle">收音控制</h2><span id="status" class="row dot" role="status">待機</span>
+        <div class="row" style="gap:6px"><h2 id="controlsTitle">收音控制</h2><span id="liveCloudTag" class="cloud-pill" hidden>雲端</span></div>
+        <span id="status" class="row dot" role="status">待機</span>
       </div>
       <div>
         <div class="source row">
@@ -370,6 +476,23 @@ details.adv-box dl { margin:0; font-size:13px }
         </select>
       </div>
       <label class="row spread">顯示原文<input id="showOriginal" type="checkbox" role="switch" checked></label>
+      <div class="row spread" id="subStyleRow">
+        字幕外觀
+        <div class="style-opts">
+          <select id="subStyle" aria-label="字幕樣式">
+            <option value="card">卡片色條</option>
+            <option value="cinema">電影無底框</option>
+          </select>
+          <select id="subTheme" aria-label="字幕配色">
+            <option value="yellow_white">黃/白</option>
+            <option value="cyan_yellow">青/黃</option>
+          </select>
+          <select id="subOrder" aria-label="雙語順序">
+            <option value="ja_first">原文在上</option>
+            <option value="zh_first">譯文在上</option>
+          </select>
+        </div>
+      </div>
       <div class="row spread">
         字幕大小
         <div class="row stepper">
@@ -434,7 +557,7 @@ details.adv-box dl { margin:0; font-size:13px }
     <div class="panel tr-pane">
       <div class="row spread">
         <h2>日文原文</h2>
-        <span id="trModelHint" class="tr-meta">目前模型：GalTransl-v4-4B</span>
+        <div class="row" style="gap:6px"><span id="trCloudTag" class="cloud-pill" hidden>雲端</span><span id="trModelHint" class="tr-meta">目前模型：GalTransl-v4-4B</span></div>
       </div>
       <div id="trLiveBusy" class="tr-hint" hidden>即時字幕運行中（共用 GPU 顯存），停止收音後才能使用文字精翻。</div>
       <textarea id="trInput" class="tr-textarea" lang="ja" placeholder="貼上日文對白、台詞或多段落文字（空白行會保留）…"></textarea>
@@ -469,20 +592,21 @@ details.adv-box dl { margin:0; font-size:13px }
   <section id="filesView" class="file-grid" aria-label="檔案翻譯" hidden>
     <div class="panel tr-pane">
       <div class="row spread">
-        <h2>匯入影音、字幕或歌詞</h2>
+        <div class="row" style="gap:6px"><h2>匯入影音、字幕或歌詞</h2><span id="fileCloudTag" class="cloud-pill" hidden>雲端</span></div>
         <span class="tr-meta">上限：文字/字幕 20 MB · 影音 2 GB</span>
       </div>
       <div id="fileBusyHint" class="tr-hint" hidden></div>
-      <div id="fileDrop" class="dropzone" tabindex="0" role="button" aria-label="拖放或點擊選擇檔案">
+      <div id="fileDrop" class="dropzone" tabindex="0" role="button" aria-label="拖放或點擊多選檔案">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
-        <strong>拖放檔案至此，或點擊選擇</strong>
-        <span>支援 MP3、WAV、MP4、MKV、SRT、VTT、LRC、TXT</span>
+        <strong>拖放一個或多個檔案至此，或點擊多選</strong>
+        <span>支援批次自動排隊：MP3、WAV、MP4、MKV、SRT、VTT、LRC、TXT</span>
       </div>
-      <input id="fileInput" type="file" accept=".mp3,.wav,.mp4,.mkv,.txt,.srt,.vtt,.lrc" hidden>
+      <input id="fileInput" type="file" multiple accept=".mp3,.wav,.mp4,.mkv,.txt,.srt,.vtt,.lrc" hidden>
       <div id="filePicked" class="file-picked" hidden>
         <span id="filePickedName" class="file-picked-name"></span>
         <span id="filePickedMeta" class="tr-meta"></span>
       </div>
+      <div id="filePickedList" class="picked-list" hidden></div>
       <div class="tr-opts">
         <select id="fileMode" aria-label="翻譯模型">
           <option value="quality">GalTransl-v4-4B</option>
@@ -517,10 +641,21 @@ details.adv-box dl { margin:0; font-size:13px }
       </div>
     </div>
     <div class="panel tr-pane">
-      <div class="row spread">
-        <h2>處理進度與成品下載</h2>
-        <span id="fileJobBadge" class="tr-meta">待機</span>
+      <div class="row spread" style="flex-wrap:wrap;gap:8px">
+        <div class="row" style="gap:10px">
+          <h2>任務佇列與成品</h2>
+          <span id="fileJobBadge" class="tr-meta">待機</span>
+        </div>
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <div class="seg-group" role="group" aria-label="預覽版面欄數">
+            <button id="fileCols1" class="seg-btn" type="button" aria-pressed="false">1 格</button>
+            <button id="fileCols2" class="seg-btn" type="button" aria-pressed="true">2 格</button>
+          </div>
+          <button id="fileSaveAllDir" class="outline" type="button" style="min-height:30px;height:30px;font-size:12px" hidden>全部存到資料夾…</button>
+          <button id="fileCancelAll" class="outline" type="button" style="min-height:30px;height:30px;font-size:12px" hidden>全部取消</button>
+        </div>
       </div>
+      <div id="fileJobGrid" class="job-grid cols-2" hidden></div>
       <div id="fileProgressBox" hidden>
         <div class="row spread" style="margin-bottom:6px;font-size:13px">
           <span id="fileStageText">準備中…</span>
@@ -547,7 +682,7 @@ details.adv-box dl { margin:0; font-size:13px }
         </table>
       </div>
       <button id="filePreviewMore" class="outline file-preview-more" type="button" hidden></button>
-      <div id="fileEmpty" class="gloss-empty">匯入檔案並按「開始處理」後，可於此查看即時進度、完整譯文與下載成品。</div>
+      <div id="fileEmpty" class="gloss-empty">匯入一個或多個檔案並按「開始處理」後，系統會自動排隊翻譯；點卡片下箭頭可展開預覽並分別下載或自選資料夾儲存。</div>
     </div>
   </section>
 </main>
@@ -659,6 +794,45 @@ details.adv-box dl { margin:0; font-size:13px }
     <button class="outline" autofocus>取消</button><button id="confirm" class="primary">清除</button>
   </form>
 </dialog>
+<aside id="perfDock" aria-label="即時效能儀表" hidden>
+  <button id="perfPill" type="button" title="展開效能儀表">
+    <span class="dot" data-state="ok" id="perfPillDot"></span>
+    <span id="perfPillText">0 字/s · GPU —</span>
+  </button>
+  <div class="perf-card">
+    <div class="perf-head">
+      <span class="perf-title"><span class="dot" data-state="ok" id="perfStatusDot"></span>效能儀表</span>
+      <div class="row" style="gap:4px">
+        <span id="perfModelName" class="perf-model"></span>
+        <button id="perfToggleBtn" type="button" aria-label="收合效能儀表" title="收合">−</button>
+      </div>
+    </div>
+    <div class="perf-gauges">
+      <div class="perf-gauge">
+        <svg class="gauge-svg" viewBox="0 0 100 60" aria-hidden="true">
+          <path class="gauge-track" d="M 12 52 A 38 38 0 0 1 88 52"/>
+          <path id="perfSpeedArc" class="gauge-fill" d="M 12 52 A 38 38 0 0 1 88 52" stroke-dasharray="119.38" stroke-dashoffset="119.38"/>
+          <line id="perfSpeedNeedle" class="gauge-needle" x1="50" y1="52" x2="50" y2="20"/>
+          <circle class="gauge-hub" cx="50" cy="52" r="3.4"/>
+        </svg>
+        <div id="perfSpeedVal" class="gauge-val">0</div>
+        <div class="gauge-unit">字 / 秒</div>
+        <div id="perfSpeedSub" class="gauge-sub">待機</div>
+      </div>
+      <div class="perf-gauge">
+        <svg class="gauge-svg" viewBox="0 0 100 60" aria-hidden="true">
+          <path class="gauge-track" d="M 12 52 A 38 38 0 0 1 88 52"/>
+          <path id="perfGpuArc" class="gauge-fill gpu-ok" d="M 12 52 A 38 38 0 0 1 88 52" stroke-dasharray="119.38" stroke-dashoffset="119.38"/>
+          <line id="perfGpuNeedle" class="gauge-needle" x1="50" y1="52" x2="50" y2="20"/>
+          <circle class="gauge-hub" cx="50" cy="52" r="3.4"/>
+        </svg>
+        <div id="perfGpuVal" class="gauge-val">—</div>
+        <div class="gauge-unit">GPU %</div>
+        <div id="perfGpuSub" class="gauge-sub">VRAM —</div>
+      </div>
+    </div>
+  </div>
+</aside>
 <div id="toast" role="status" hidden></div>
 </body>
 </html>

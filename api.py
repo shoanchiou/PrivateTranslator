@@ -17,8 +17,9 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from core import load_config, load_glossary, save_glossary
+from core import load_config, load_glossary, save_glossary, update_config
 from core.asr import ASREngine
+from core.gpu import get_gpu_telemetry_async
 from core.jobs import (
     InsufficientStorageError,
     JobManager,
@@ -285,6 +286,7 @@ def create_app() -> FastAPI:
             "overlay": {
                 "available": cb is not None,
                 "visible": bool(cb["is_visible"]()) if cb is not None else False,
+                "click_through": bool(cb["is_click_through"]()) if (cb is not None and "is_click_through" in cb) else False,
             },
             "env": {
                 "ollama_ok": tr_status.get("ollama_reachable") is True,
@@ -298,6 +300,15 @@ def create_app() -> FastAPI:
             "job": jobs.get_active_summary(),
         }
 
+    @app.get("/v1/telemetry")
+    async def telemetry_get():
+        translator: Translator = app.state.translator
+        gpu = await get_gpu_telemetry_async()
+        return {
+            "speed": translator.get_speed_telemetry(),
+            "gpu": gpu,
+        }
+
     @app.post("/v1/overlay/show")
     async def overlay_show():
         _ensure_not_shutting_down()
@@ -307,15 +318,126 @@ def create_app() -> FastAPI:
         cb["show"]()
         return {"ok": True, "available": True, "visible": True}
 
+    @app.get("/v1/overlay/prefs")
+    async def overlay_get_prefs():
+        cb = getattr(app.state, "overlay_callbacks", None)
+        if cb is not None and "get_prefs" in cb:
+            return cb["get_prefs"]()
+        ov = load_config().get("overlay", {})
+        return {
+            "style": str(ov.get("style", "card")) if ov.get("style") in ("card", "cinema") else "card",
+            "theme": str(ov.get("theme", "yellow_white")) if ov.get("theme") in ("yellow_white", "cyan_yellow") else "yellow_white",
+            "font_size": max(14, min(44, int(ov.get("font_size", 24)))),
+            "opacity": max(0.0, min(0.98, float(ov.get("opacity", 0.86)))),
+            "show_original": bool(ov.get("show_original", True)),
+            "original_first": bool(ov.get("original_first", True)),
+            "max_lines": max(1, min(8, int(ov.get("max_lines", 8)))),
+            "font_family": str(ov.get("font_family", "Microsoft JhengHei UI")),
+            "click_through": bool(cb["is_click_through"]()) if (cb is not None and "is_click_through" in cb) else False,
+        }
+
+    @app.put("/v1/overlay/prefs")
+    async def overlay_put_prefs(request: Request):
+        _ensure_not_shutting_down()
+        body = await _read_json_body(request, max_bytes=8192)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="請求內容必須是 JSON 物件")
+
+        valid_fonts = {"Microsoft JhengHei UI", "Noto Sans TC", "DFKai-SB", "Segoe UI"}
+        updates: dict[str, Any] = {}
+        if "style" in body:
+            val = str(body["style"]).strip().lower()
+            if val not in ("card", "cinema"):
+                raise HTTPException(status_code=400, detail="style 僅支援 card 或 cinema")
+            updates["style"] = val
+        if "theme" in body:
+            val = str(body["theme"]).strip().lower()
+            if val not in ("yellow_white", "cyan_yellow"):
+                raise HTTPException(status_code=400, detail="theme 僅支援 yellow_white 或 cyan_yellow")
+            updates["theme"] = val
+        if "font_size" in body:
+            try:
+                updates["font_size"] = max(14, min(44, int(body["font_size"])))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="font_size 必須是數字") from exc
+        if "opacity" in body:
+            try:
+                updates["opacity"] = max(0.0, min(0.98, round(float(body["opacity"]), 2)))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="opacity 必須是數字") from exc
+        if "show_original" in body:
+            if not isinstance(body["show_original"], bool):
+                raise HTTPException(status_code=400, detail="show_original 必須是布林值")
+            updates["show_original"] = body["show_original"]
+        if "original_first" in body:
+            if not isinstance(body["original_first"], bool):
+                raise HTTPException(status_code=400, detail="original_first 必須是布林值")
+            updates["original_first"] = body["original_first"]
+        if "max_lines" in body:
+            try:
+                updates["max_lines"] = max(1, min(8, int(body["max_lines"])))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="max_lines 必須是數字") from exc
+        if "font_family" in body:
+            fam = str(body["font_family"]).strip()
+            if fam not in valid_fonts:
+                raise HTTPException(status_code=400, detail="不支援的字體名稱")
+            updates["font_family"] = fam
+
+        runtime_updates = dict(updates)
+        if "click_through" in body:
+            if not isinstance(body["click_through"], bool):
+                raise HTTPException(status_code=400, detail="click_through 必須是布林值")
+            runtime_updates["click_through"] = body["click_through"]
+
+        if updates:
+            def _apply_cfg(cfg: dict) -> None:
+                ov = cfg.setdefault("overlay", {})
+                ov.update(updates)
+            new_cfg = update_config(_apply_cfg)
+            app.state.config = new_cfg
+
+        cb = getattr(app.state, "overlay_callbacks", None)
+        if cb is not None and "apply_prefs" in cb:
+            return cb["apply_prefs"](runtime_updates)
+
+        ov = load_config().get("overlay", {})
+        return {
+            "style": str(ov.get("style", "card")),
+            "theme": str(ov.get("theme", "yellow_white")),
+            "font_size": int(ov.get("font_size", 24)),
+            "opacity": float(ov.get("opacity", 0.86)),
+            "show_original": bool(ov.get("show_original", True)),
+            "original_first": bool(ov.get("original_first", True)),
+            "max_lines": int(ov.get("max_lines", 8)),
+            "font_family": str(ov.get("font_family", "Microsoft JhengHei UI")),
+            "click_through": bool(runtime_updates.get("click_through", False)),
+        }
+
     # --- M1 Live Routes ---
 
     @app.post("/v1/live/start")
-    async def live_start():
+    async def live_start(request: Request):
         _ensure_not_shutting_down()
+        expected_endpoint_sig: str | None = None
+        raw_body = await request.body()
+        if raw_body and raw_body.strip():
+            if len(raw_body) > 4096:
+                raise HTTPException(status_code=413, detail="請求內容過大")
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="無效的 JSON 內容") from exc
+            if not isinstance(parsed, dict):
+                raise HTTPException(status_code=400, detail="請求內容必須是 JSON 物件")
+            if "expected_endpoint_sig" in parsed and parsed["expected_endpoint_sig"] is not None:
+                if not isinstance(parsed["expected_endpoint_sig"], str):
+                    raise HTTPException(status_code=400, detail="expected_endpoint_sig 必須是字串")
+                expected_endpoint_sig = parsed["expected_endpoint_sig"]
         live: LivePipeline = app.state.live
         try:
-            return await live.start()
-        except TranslatorBusyError as exc:
+            return await live.start(expected_endpoint_sig=expected_endpoint_sig)
+        except (TranslatorBusyError, EndpointMismatchError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ModelSwitchError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -595,6 +717,7 @@ def create_app() -> FastAPI:
         use_glossary: str = Query("true"),
         encoding: str = Query("auto"),
         client_request_id: str | None = Query(None, max_length=64),
+        expected_endpoint_sig: str | None = Query(None, max_length=512),
     ):
         _ensure_not_shutting_down()
         content_type = (request.headers.get("content-type") or "").lower()
@@ -626,6 +749,7 @@ def create_app() -> FastAPI:
                 use_glossary=glossary_flag,
                 encoding=encoding.strip().lower(),
                 client_request_id=client_request_id,
+                expected_endpoint_sig=expected_endpoint_sig,
             )
         except ServiceShuttingDownError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -633,7 +757,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
         except InsufficientStorageError as exc:
             raise HTTPException(status_code=507, detail=str(exc)) from exc
-        except TranslatorBusyError as exc:
+        except (TranslatorBusyError, EndpointMismatchError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -641,7 +765,12 @@ def create_app() -> FastAPI:
     @app.get("/v1/jobs")
     async def jobs_list():
         jobs: JobManager = app.state.jobs
-        return {"jobs": jobs.list_jobs()}
+        return {"jobs": jobs.list_jobs(), **jobs.get_queue_stats()}
+
+    @app.post("/v1/jobs/cancel-all")
+    async def jobs_cancel_all():
+        jobs: JobManager = app.state.jobs
+        return jobs.cancel_all_jobs()
 
     @app.get("/v1/jobs/{job_id}")
     async def jobs_get(job_id: str):
@@ -670,6 +799,18 @@ def create_app() -> FastAPI:
         if data is None:
             raise HTTPException(status_code=404, detail="找不到指定的任務")
         return data
+
+    @app.post("/v1/jobs/{job_id}/open-folder")
+    async def jobs_open_folder(job_id: str):
+        jobs: JobManager = app.state.jobs
+        folder = jobs.get_output_dir(job_id)
+        if folder is None:
+            raise HTTPException(status_code=404, detail="找不到指定的任務輸出資料夾")
+        try:
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"無法開啟資料夾：{exc}") from exc
+        return {"ok": True, "path": str(folder)}
 
     @app.get("/v1/jobs/{job_id}/download/{key}")
     async def jobs_download(job_id: str, key: str):

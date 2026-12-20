@@ -454,6 +454,7 @@ class Translator:
         self._degraded_models: dict[tuple[str, str], tuple[str, float]] = {}
         self._vram_status: list[dict[str, Any]] = []
         self._vram_updated_at: float = 0.0
+        self._last_speed: dict[str, Any] | None = None
 
         # Local live circuit breaker
         self._cb_open_until: float = 0.0
@@ -1175,6 +1176,7 @@ class Translator:
         """Execute ONE translation with shared wall-clock deadline across initial call + single retry."""
         active_gloss = dict(matched)
         default_opts = _opts_for_style(prof.prompt_style, is_live=is_live, loop_retry=False)
+        t_exec = time.perf_counter()
         deadline = time.monotonic() + max(0.5, float(deadline_sec))
 
         def _remaining() -> float:
@@ -1250,6 +1252,16 @@ class Translator:
             self._active_provider_id = prof.id
             self._active_mode = "live" if is_live else "quality"
             zh_tw = convert_to_tw_with_glossary(cleaned, active_gloss, self._cc, self._cc_t2s)
+            elapsed_sec = max(0.02, time.perf_counter() - t_exec)
+            chars = len(zh_tw.strip())
+            self._last_speed = {
+                "chars_per_sec": round(chars / elapsed_sec, 1) if chars > 0 else 0.0,
+                "chars": chars,
+                "elapsed_ms": round(elapsed_sec * 1000.0, 1),
+                "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+                "provider_name": prof.name,
+                "updated_at": time.monotonic(),
+            }
             return zh_tw, cleaned, (done_reason == "length"), ttft_ms
 
     # --- Public Translation Methods ---
@@ -1848,6 +1860,32 @@ class Translator:
                 ),
                 "vram_status": ps,
             }
+
+    def get_speed_telemetry(self) -> dict[str, Any]:
+        last = self._last_speed
+        if last is None:
+            return {
+                "chars_per_sec": 0.0,
+                "last_chars_per_sec": None,
+                "ttft_ms": None,
+                "elapsed_ms": None,
+                "provider_name": None,
+                "age_sec": None,
+                "busy_mode": self._session_mode,
+                "vram_status": self._vram_status,
+            }
+        age_sec = round(max(0.0, time.monotonic() - float(last["updated_at"])), 1)
+        is_active = self._session_mode is not None or age_sec <= 8.0
+        return {
+            "chars_per_sec": float(last["chars_per_sec"]) if is_active else 0.0,
+            "last_chars_per_sec": float(last["chars_per_sec"]),
+            "ttft_ms": last.get("ttft_ms"),
+            "elapsed_ms": last.get("elapsed_ms"),
+            "provider_name": last.get("provider_name"),
+            "age_sec": age_sec,
+            "busy_mode": self._session_mode,
+            "vram_status": self._vram_status,
+        }
 
     def get_status(self) -> dict[str, Any]:
         live_prof = self.get_profile_for_mode("live")

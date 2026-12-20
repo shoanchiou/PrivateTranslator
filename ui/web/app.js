@@ -32,6 +32,68 @@
     return precise ? clock + "," + String(ms % 1000).padStart(3, "0") : clock;
   }
   const bilingual = line => line.ja + "\r\n" + line.zh_tw;
+  function _fallbackBlobDownload(blob, filename) {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+  }
+  function _pickerTypesFor(filename) {
+    const extIdx = filename.lastIndexOf(".");
+    const ext = extIdx >= 0 ? filename.slice(extIdx).toLowerCase() : ".txt";
+    const descMap = { ".srt": "SRT 字幕檔", ".vtt": "VTT 字幕檔", ".lrc": "LRC 歌詞檔", ".txt": "文字檔" };
+    return [{ description: descMap[ext] || "文字檔案", accept: { "text/plain": [ext] } }];
+  }
+  async function saveBlobWithPicker(blob, suggestedName) {
+    if (typeof window.showSaveFilePicker === "function") {
+      try {
+        const handle = await window.showSaveFilePicker({
+          suggestedName,
+          id: "pt-downloads",
+          types: _pickerTypesFor(suggestedName)
+        });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        toast("已儲存：" + (handle.name || suggestedName));
+        return true;
+      } catch (err) {
+        if (err && err.name === "AbortError") return false;
+        // Fallback cleanly if File System Access API is blocked in this context.
+      }
+    }
+    _fallbackBlobDownload(blob, suggestedName);
+    toast("已下載：" + suggestedName);
+    return true;
+  }
+  async function saveUrlWithPicker(url, suggestedName) {
+    if (typeof window.showSaveFilePicker === "function") {
+      try {
+        const handle = await window.showSaveFilePicker({
+          suggestedName,
+          id: "pt-downloads",
+          types: _pickerTypesFor(suggestedName)
+        });
+        const resp = await fetch(url, { cache: "no-store", mode: "same-origin" });
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const blob = await resp.blob();
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        toast("已儲存：" + (handle.name || suggestedName));
+        return true;
+      } catch (err) {
+        if (err && err.name === "AbortError") return false;
+        toast("另存失敗，改用瀏覽器下載：" + (err.message || err));
+      }
+    }
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = suggestedName;
+    link.click();
+    return true;
+  }
   function download(format) {
     if (!current.lines.length) return;
     const txt = format === "txt";
@@ -40,12 +102,9 @@
       const times = timestamp(line.start_ms, true) + " --> " + timestamp(line.end_ms, true);
       return [i + 1, times, format === "srt" ? line.zh_tw : bilingual(line)].join("\r\n");
     }).join("\r\n\r\n");
-    const link = document.createElement("a");
-    const file = new Blob(["\uFEFF", body, "\r\n"], { type: "text/plain;charset=utf-8" });
-    link.href = URL.createObjectURL(file);
-    link.download = ["字幕", current.name, format].join("-") + (txt ? ".txt" : ".srt");
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    const blob = new Blob(["\uFEFF", body, "\r\n"], { type: "text/plain;charset=utf-8" });
+    const filename = ["字幕", current.name, format].join("-") + (txt ? ".txt" : ".srt");
+    saveBlobWithPicker(blob, filename);
   }
   async function copy(line) {
     try {
@@ -58,12 +117,32 @@
 
   // Only display preferences survive a reload.
   let size = 32;
+  let subStyle = "card";
+  let subTheme = "yellow_white";
+  let subOrder = "ja_first";
   try {
     const saved = JSON.parse(localStorage.getItem("subtitle-display"));
     if (Number.isInteger(saved?.size)) size = Math.max(20, Math.min(48, saved.size));
     $("showOriginal").checked = saved?.ja !== false;
+    if (saved?.style === "cinema" || saved?.style === "card") subStyle = saved.style;
+    if (saved?.theme === "cyan_yellow" || saved?.theme === "yellow_white") subTheme = saved.theme;
+    if (saved?.order === "zh_first" || saved?.order === "ja_first") subOrder = saved.order;
   } catch { /* Storage may be blocked for file URLs. */ }
-  function display(delta, save = true) {
+  function applySubAppearanceToPreview() {
+    const previewEl = $("preview");
+    previewEl.classList.toggle("style-card", subStyle === "card");
+    previewEl.classList.toggle("style-cinema", subStyle === "cinema");
+    previewEl.classList.toggle("theme-cyan_yellow", subTheme === "cyan_yellow");
+    previewEl.classList.toggle("zh-first", subOrder === "zh_first");
+    if ($("subStyle") && $("subStyle").value !== subStyle) $("subStyle").value = subStyle;
+    if ($("subTheme") && $("subTheme").value !== subTheme) $("subTheme").value = subTheme;
+    if ($("subOrder") && $("subOrder").value !== subOrder) $("subOrder").value = subOrder;
+  }
+  function pushOverlayPrefsSilently(patch) {
+    if (file || api !== "online" || typeof kernel?.saveOverlayPrefs !== "function") return;
+    kernel.saveOverlayPrefs(patch).catch(() => { /* Non-fatal sync */ });
+  }
+  function display(delta, save = true, syncRemote = false) {
     size = Math.max(20, Math.min(48, size + delta));
     write("size", size);
     $("smaller").disabled = size <= 20;
@@ -71,13 +150,43 @@
     $("preview").style.setProperty("--size", size + "px");
     const ja = $("showOriginal").checked;
     $("original").hidden = !ja;
+    applySubAppearanceToPreview();
     if (save) {
-      try { localStorage.setItem("subtitle-display", JSON.stringify({ size, ja })); }
-      catch { /* Settings still apply to this page. */ }
+      try {
+        localStorage.setItem("subtitle-display", JSON.stringify({
+          size, ja, style: subStyle, theme: subTheme, order: subOrder
+        }));
+      } catch { /* Settings still apply to this page. */ }
+    }
+    if (syncRemote) {
+      pushOverlayPrefsSilently({
+        show_original: ja,
+        style: subStyle,
+        theme: subTheme,
+        original_first: subOrder === "ja_first"
+      });
     }
   }
-  display(0, false);
-  $("showOriginal").onchange = () => display(0);
+  display(0, false, false);
+  $("showOriginal").onchange = () => display(0, true, true);
+  if ($("subStyle")) {
+    $("subStyle").onchange = () => {
+      subStyle = $("subStyle").value === "cinema" ? "cinema" : "card";
+      display(0, true, true);
+    };
+  }
+  if ($("subTheme")) {
+    $("subTheme").onchange = () => {
+      subTheme = $("subTheme").value === "cyan_yellow" ? "cyan_yellow" : "yellow_white";
+      display(0, true, true);
+    };
+  }
+  if ($("subOrder")) {
+    $("subOrder").onchange = () => {
+      subOrder = $("subOrder").value === "zh_first" ? "zh_first" : "ja_first";
+      display(0, true, true);
+    };
+  }
   $("smaller").onclick = () => display(-2);
   $("larger").onclick = () => display(2);
   $("fullscreen").onclick = async () => {
@@ -400,13 +509,24 @@
       if (qOpt && qOpt.textContent !== qualName) qOpt.textContent = qualName;
       if (lOpt && lOpt.textContent !== liveName) lOpt.textContent = liveName;
     }
+    const liveRemote = tr?.live_provider_kind === "openai_compat";
+    const qualRemote = tr?.quality_provider_kind === "openai_compat";
+    const trModeVal = $("trMode")?.value || "quality";
+    const fileModeVal = $("fileMode")?.value || "quality";
+    if ($("liveCloudTag")) $("liveCloudTag").hidden = !liveRemote;
+    if ($("trCloudTag")) $("trCloudTag").hidden = !(trModeVal === "live" ? liveRemote : qualRemote);
+    if ($("fileCloudTag")) $("fileCloudTag").hidden = !(fileModeVal === "live" ? liveRemote : qualRemote);
   }
   const connectionName = { online: "已連線", offline: "離線", connecting: "連線中" };
+  let diagSummaryDl = null;
+  let diagAdvDetails = null;
+  let diagAdvDl = null;
   function diagnose() {
-    const dl = document.createElement("dl");
-    const add = (key, value) => dl.append(element("dt", key), element("dd", value ?? "—"));
-    const advDl = document.createElement("dl");
-    const addAdv = (key, value) => advDl.append(element("dt", key), element("dd", value ?? "—"));
+    const detailsEl = $("details");
+    const summaryNodes = [];
+    const advNodes = [];
+    const add = (key, value) => summaryNodes.push(element("dt", key), element("dd", value ?? "—"));
+    const addAdv = (key, value) => advNodes.push(element("dt", key), element("dd", value ?? "—"));
 
     add("本機服務", connectionName[api]);
     add("字幕串流", connectionName[ws]);
@@ -458,15 +578,26 @@
       if (!health) add("模型狀態", "等待回報");
     }
 
-    const nodes = [dl];
-    if (advDl.children.length > 0) {
-      const advDetails = document.createElement("details");
-      advDetails.className = "adv-box";
-      const summaryEl = element("summary", "進階技術數據");
-      advDetails.append(summaryEl, advDl);
-      nodes.push(advDetails);
+    if (!diagSummaryDl) {
+      diagSummaryDl = document.createElement("dl");
     }
-    $("details").replaceChildren(...nodes);
+    diagSummaryDl.replaceChildren(...summaryNodes);
+
+    if (advNodes.length > 0) {
+      if (!diagAdvDetails) {
+        diagAdvDetails = document.createElement("details");
+        diagAdvDetails.className = "adv-box";
+        const summaryEl = element("summary", "進階技術數據");
+        diagAdvDl = document.createElement("dl");
+        diagAdvDetails.append(summaryEl, diagAdvDl);
+      }
+      diagAdvDl.replaceChildren(...advNodes);
+      if (detailsEl.children.length !== 2 || detailsEl.children[0] !== diagSummaryDl || detailsEl.children[1] !== diagAdvDetails) {
+        detailsEl.replaceChildren(diagSummaryDl, diagAdvDetails);
+      }
+    } else if (detailsEl.children.length !== 1 || detailsEl.children[0] !== diagSummaryDl) {
+      detailsEl.replaceChildren(diagSummaryDl);
+    }
   }
   $("connection").onclick = () => {
     diagnose();
@@ -604,14 +735,23 @@
   const TEXT_EXTS = new Set(["txt"]);
   const MAX_TEXT_BYTES = 20 * 1024 * 1024;
   const MAX_MEDIA_BYTES = 2 * 1024 * 1024 * 1024;
-  const ACTIVE_JOB_STATUSES = new Set(["uploading", "running", "cancelling"]);
+  const ACTIVE_JOB_STATUSES = new Set(["uploading", "queued", "running", "cancelling"]);
 
   let pickedFile = null;
+  let pickedFiles = [];
   let fileUploading = false;
   let fileUploadAbort = null;
   let activeJob = null;
+  let jobsList = [];
+  let fileCols = 2;
+  try {
+    const savedCols = localStorage.getItem("pt-file-cols");
+    if (savedCols === "1" || savedCols === "2") fileCols = Number(savedCols);
+  } catch { /* ignore */ }
+  const expandedJobs = new Map(); // jobId -> { open, items, total, loading, unit, kind }
   let jobPollTimer = null;
   let recoveredJobs = false;
+  let syncedOverlayPrefs = false;
 
   function globalBusyMode() {
     if (activeJob?.status === "cancelling") return "cancelling";
@@ -804,6 +944,7 @@
     } finally {
       trBusy = false;
       controls();
+      if (typeof pollTelemetryNow === "function") pollTelemetryNow();
     }
   }
 
@@ -879,6 +1020,7 @@
     } finally {
       trBusy = false;
       controls();
+      if (typeof pollTelemetryNow === "function") pollTelemetryNow();
     }
   };
 
@@ -891,9 +1033,10 @@
     } catch { toast("無法存取剪貼簿，請手動複製"); }
   };
 
-  // --- M3: 檔案翻譯 ---
+  // --- M3: Plan B 批次檔案排隊、雙格展開預覽卡片與自選資料夾下載 ---
   const STAGE_LABEL = {
     upload: "上傳檔案中…",
+    queued: "排隊等待中…",
     parse: "解析字幕／文字中…",
     transcribe: "語音辨識中…",
     translate: "翻譯內容中…",
@@ -901,10 +1044,11 @@
   };
   const STATUS_LABEL = {
     uploading: "上傳中",
+    queued: "排隊中",
     running: "處理中",
-    cancelling: "取消清理中",
+    cancelling: "取消中",
     completed: "已完成",
-    completed_with_errors: "完成（部分句失敗／截斷）",
+    completed_with_errors: "部分異常",
     cancelled: "已取消",
     failed: "失敗"
   };
@@ -924,91 +1068,171 @@
     $("fileError").hidden = !msg;
   }
 
-  function pickFile(f) {
+  function renderPickedFiles() {
+    const listBox = $("filePickedList");
+    const singleBox = $("filePicked");
+    if (!pickedFiles.length) {
+      if (singleBox) singleBox.hidden = true;
+      if (listBox) { listBox.hidden = true; listBox.replaceChildren(); }
+      if ($("fileAsrWrap")) $("fileAsrWrap").hidden = true;
+      if ($("fileEncodingWrap")) $("fileEncodingWrap").hidden = true;
+      write("fileStatusHint", "尚未選擇檔案");
+      return;
+    }
+    const hasMedia = pickedFiles.some(f => MEDIA_EXTS.has(fileExt(f.name)));
+    const hasTextOrSub = pickedFiles.some(f => !MEDIA_EXTS.has(fileExt(f.name)));
+    if ($("fileAsrWrap")) $("fileAsrWrap").hidden = !hasMedia;
+    if ($("fileEncodingWrap")) $("fileEncodingWrap").hidden = !hasTextOrSub;
+
+    if (pickedFiles.length === 1) {
+      const f = pickedFiles[0];
+      const ext = fileExt(f.name);
+      write("filePickedName", f.name);
+      write("filePickedMeta", ext.toUpperCase() + " · " + formatBytes(f.size));
+      if (singleBox) singleBox.hidden = false;
+      if (listBox) { listBox.hidden = true; listBox.replaceChildren(); }
+      const isMedia = MEDIA_EXTS.has(ext);
+      const isText = TEXT_EXTS.has(ext);
+      write("fileStatusHint", isMedia ? "將以串流方式解碼音軌並逐段辨識翻譯" : isText ? "將保留段落與空行，匯出 TXT" : "將保留原始時間軸，匯出 SRT / TXT / LRC");
+      return;
+    }
+
+    if (singleBox) singleBox.hidden = true;
+    if (listBox) {
+      listBox.hidden = false;
+      listBox.replaceChildren(...pickedFiles.map((f, idx) => {
+        const row = document.createElement("div");
+        row.className = "picked-item";
+        const nameEl = element("span", f.name);
+        nameEl.className = "picked-item-name";
+        const metaEl = element("span", fileExt(f.name).toUpperCase() + " · " + formatBytes(f.size));
+        metaEl.className = "tr-meta";
+        const rmBtn = element("button", "移除");
+        rmBtn.type = "button";
+        rmBtn.className = "outline";
+        rmBtn.disabled = fileUploading;
+        rmBtn.onclick = () => {
+          pickedFiles.splice(idx, 1);
+          pickedFile = pickedFiles[0] || null;
+          renderPickedFiles();
+          syncFileAvailability();
+        };
+        row.append(nameEl, metaEl, rmBtn);
+        return row;
+      }));
+    }
+    const totalBytes = pickedFiles.reduce((acc, f) => acc + f.size, 0);
+    write("fileStatusHint", `已選 ${pickedFiles.length} 個檔案（共 ${formatBytes(totalBytes)}），按下開始後將自動依序排隊`);
+  }
+
+  function pickFiles(fileList) {
     showFileError("");
-    if (!f) return;
-    const ext = fileExt(f.name);
-    const isMedia = MEDIA_EXTS.has(ext);
-    const isSub = SUB_EXTS.has(ext);
-    const isText = TEXT_EXTS.has(ext);
-    if (!isMedia && !isSub && !isText) {
-      pickedFile = null;
-      $("filePicked").hidden = true;
-      showFileError("不支援的檔案格式，請選擇 MP3、WAV、MP4、MKV、SRT、VTT、LRC 或 TXT。");
-      syncFileAvailability();
-      return;
+    const incoming = Array.from(fileList || []).filter(Boolean);
+    if (!incoming.length) return;
+    const errs = [];
+    let added = 0;
+    for (const f of incoming) {
+      const ext = fileExt(f.name);
+      const isMedia = MEDIA_EXTS.has(ext);
+      const isSub = SUB_EXTS.has(ext);
+      const isText = TEXT_EXTS.has(ext);
+      if (!isMedia && !isSub && !isText) {
+        errs.push(`不支援格式：${f.name}`);
+        continue;
+      }
+      const maxBytes = isMedia ? MAX_MEDIA_BYTES : MAX_TEXT_BYTES;
+      if (f.size > maxBytes) {
+        errs.push(`超過上限（${isMedia ? "2 GB" : "20 MB"}）：${f.name}`);
+        continue;
+      }
+      if (f.size === 0) {
+        errs.push(`檔案為空：${f.name}`);
+        continue;
+      }
+      if (!pickedFiles.some(x => x.name === f.name && x.size === f.size && x.lastModified === f.lastModified)) {
+        pickedFiles.push(f);
+        added++;
+      }
     }
-    const maxBytes = isMedia ? MAX_MEDIA_BYTES : MAX_TEXT_BYTES;
-    if (f.size > maxBytes) {
-      pickedFile = null;
-      $("filePicked").hidden = true;
-      showFileError("檔案超過大小上限（" + (isMedia ? "2 GB" : "20 MB") + "）。");
-      syncFileAvailability();
-      return;
+    if (pickedFiles.length > 20) {
+      pickedFiles = pickedFiles.slice(0, 20);
+      errs.push("單批最多加入 20 個檔案");
     }
-    if (f.size === 0) {
-      pickedFile = null;
-      $("filePicked").hidden = true;
-      showFileError("檔案內容不可為空。");
-      syncFileAvailability();
-      return;
-    }
-    pickedFile = f;
-    write("filePickedName", f.name);
-    write("filePickedMeta", ext.toUpperCase() + " · " + formatBytes(f.size));
-    $("filePicked").hidden = false;
-    $("fileAsrWrap").hidden = !isMedia;
-    $("fileEncodingWrap").hidden = isMedia;
-    write("fileStatusHint", isMedia ? "將以串流方式解碼音軌並逐段辨識翻譯" : isText ? "將保留段落與空行，匯出 TXT" : "將保留原始時間軸，匯出 SRT / TXT / LRC");
+    pickedFile = pickedFiles[0] || null;
+    if (errs.length) showFileError(errs.join("　"));
+    else if (added > 0 && pickedFiles.length > 1) toast(`已加入佇列（共 ${pickedFiles.length} 檔）`);
+    renderPickedFiles();
     syncFileAvailability();
+  }
+
+  function syncFileColsUI() {
+    const grid = $("fileJobGrid");
+    if (grid) grid.classList.toggle("cols-2", fileCols === 2);
+    if ($("fileCols1")) $("fileCols1").setAttribute("aria-pressed", String(fileCols === 1));
+    if ($("fileCols2")) $("fileCols2").setAttribute("aria-pressed", String(fileCols === 2));
+  }
+  if ($("fileCols1")) {
+    $("fileCols1").onclick = () => {
+      fileCols = 1;
+      try { localStorage.setItem("pt-file-cols", "1"); } catch { /* ignore */ }
+      syncFileColsUI();
+    };
+  }
+  if ($("fileCols2")) {
+    $("fileCols2").onclick = () => {
+      fileCols = 2;
+      try { localStorage.setItem("pt-file-cols", "2"); } catch { /* ignore */ }
+      syncFileColsUI();
+    };
+  }
+  syncFileColsUI();
+
+  function _hasActiveServerJobs() {
+    return jobsList.some(j => ACTIVE_JOB_STATUSES.has(j.status));
+  }
+  function _hasCompletedOutputs() {
+    return jobsList.some(j => (j.outputs || []).length > 0);
   }
 
   function syncFileAvailability() {
     const busyMode = globalBusyMode();
-    const jobActive = fileUploading || (activeJob && ACTIVE_JOB_STATUSES.has(activeJob.status));
-    const blockedByOther = !jobActive && busyMode !== "idle";
+    const jobActive = fileUploading || _hasActiveServerJobs() || (activeJob && ACTIVE_JOB_STATUSES.has(activeJob.status));
+    const blockedByOther = busyMode === "live" || busyMode === "translate";
     $("fileBusyHint").textContent = blockedByOther ? busyReason(busyMode) : "";
     $("fileBusyHint").hidden = !blockedByOther;
-    $("fileStart").disabled = file || !available() || !pickedFile || jobActive || blockedByOther;
-    $("fileCancel").hidden = !jobActive;
-    $("fileCancel").disabled = activeJob?.status === "cancelling";
-    $("fileCancel").textContent = activeJob?.status === "cancelling" ? "清理中…" : "取消";
+    const canQueueMore = !fileUploading && !blockedByOther && pickedFiles.length > 0;
+    $("fileStart").disabled = file || !available() || !canQueueMore;
+    $("fileStart").textContent = _hasActiveServerJobs() ? "加入排隊" : (pickedFiles.length > 1 ? `開始批次（${pickedFiles.length}）` : "開始處理");
+    $("fileCancel").hidden = !fileUploading;
+    $("fileCancel").disabled = !fileUploading;
+    if ($("fileCancelAll")) {
+      const showCancelAll = _hasActiveServerJobs();
+      $("fileCancelAll").hidden = !showCancelAll;
+      $("fileCancelAll").disabled = !showCancelAll;
+    }
+    if ($("fileSaveAllDir")) {
+      const showSaveAll = _hasCompletedOutputs();
+      $("fileSaveAllDir").hidden = !showSaveAll;
+      $("fileSaveAllDir").disabled = !showSaveAll;
+    }
   }
 
-  let filePreviewState = {
-    jobId: null,
-    items: [],
-    total: 0,
-    previewLimit: 20,
-    expanded: false,
-    collapsedBox: false,
-    loading: false,
-    unit: "句",
-    kind: ""
-  };
-
-  function resetFilePreview() {
-    filePreviewState = {
-      jobId: null,
-      items: [],
-      total: 0,
-      previewLimit: 20,
-      expanded: false,
-      collapsedBox: false,
-      loading: false,
-      unit: "句",
-      kind: ""
-    };
-    $("filePreviewBar").hidden = true;
-    $("filePreviewWrap").hidden = true;
-    $("filePreviewWrap").classList.remove("expanded");
-    $("filePreviewMore").hidden = true;
-  }
-
-  function renderFilePreviewTable(visibleItems) {
-    const tbody = $("filePreviewBody");
-    tbody.replaceChildren();
-    for (const item of visibleItems) {
+  function _buildPreviewTableEl(items, kind) {
+    const wrap = document.createElement("div");
+    wrap.className = "job-preview-scroll";
+    const table = document.createElement("table");
+    table.setAttribute("aria-label", "翻譯結果");
+    table.setAttribute("translate", "no");
+    const thead = document.createElement("thead");
+    const htr = document.createElement("tr");
+    htr.append(
+      element("th", kind === "text" ? "行號" : "時間碼"),
+      element("th", "原文"),
+      element("th", "繁體中文")
+    );
+    thead.append(htr);
+    const tbody = document.createElement("tbody");
+    for (const item of items) {
       const tr = document.createElement("tr");
       const firstCell = item.start_ms != null
         ? timestamp(item.start_ms)
@@ -1030,262 +1254,285 @@
       tr.append(tdTime, tdJa, tdZh);
       tbody.append(tr);
     }
+    table.append(thead, tbody);
+    wrap.append(table);
+    return wrap;
   }
 
-  function syncFilePreviewUI() {
-    const st = filePreviewState;
-    if (!st.items.length) {
-      $("filePreviewBar").hidden = true;
-      $("filePreviewWrap").hidden = true;
-      $("filePreviewMore").hidden = true;
-      return;
+  async function _loadCardItems(job, limit = 50) {
+    let st = expandedJobs.get(job.id);
+    if (!st) {
+      st = { open: true, items: [], total: job.total_items || 0, loading: false, unit: job.unit_label || "句", kind: job.kind || "" };
+      expandedJobs.set(job.id, st);
     }
-    $("filePreviewBar").hidden = false;
-    write("filePreviewTimeCol", st.kind === "text" ? "行號" : "時間碼");
-    const toggleBtn = $("filePreviewToggle");
-    const wrap = $("filePreviewWrap");
-    const moreBtn = $("filePreviewMore");
-
-    if (st.total <= st.previewLimit) {
-      write("filePreviewNote", "譯文結果（共 " + st.total + " " + st.unit + "）");
-      toggleBtn.disabled = false;
-      toggleBtn.setAttribute("aria-expanded", String(!st.collapsedBox));
-      write("filePreviewToggleText", st.collapsedBox ? "展開（共 " + st.total + " " + st.unit + "）" : "收合");
-      wrap.hidden = st.collapsedBox;
-      wrap.classList.remove("expanded");
-      moreBtn.hidden = true;
-      if (!st.collapsedBox) renderFilePreviewTable(st.items);
-      return;
-    }
-
-    wrap.hidden = false;
-    toggleBtn.disabled = st.loading;
-    if (!st.expanded) {
-      const visible = st.items.slice(0, st.previewLimit);
-      write("filePreviewNote", "譯文結果（顯示前 " + visible.length + " / " + st.total + " " + st.unit + "）");
-      toggleBtn.setAttribute("aria-expanded", "false");
-      write("filePreviewToggleText", st.loading ? "載入中…" : "展開全部（" + st.total + " " + st.unit + "）");
-      wrap.classList.remove("expanded");
-      moreBtn.hidden = true;
-      renderFilePreviewTable(visible);
-    } else {
-      const allLoaded = st.items.length >= st.total;
-      write(
-        "filePreviewNote",
-        allLoaded
-          ? "已顯示全部 " + st.total + " " + st.unit
-          : "譯文結果（已顯示 " + st.items.length + " / " + st.total + " " + st.unit + "）"
-      );
-      toggleBtn.setAttribute("aria-expanded", "true");
-      write("filePreviewToggleText", st.loading ? "載入中…" : "收合");
-      wrap.classList.add("expanded");
-      renderFilePreviewTable(st.items);
-      if (!allLoaded) {
-        const remaining = st.total - st.items.length;
-        moreBtn.hidden = false;
-        moreBtn.disabled = st.loading;
-        moreBtn.textContent = st.loading ? "載入中…" : "▾ 載入更多（剩餘 " + remaining + " " + st.unit + "）";
-      } else {
-        moreBtn.hidden = true;
-      }
-    }
-  }
-
-  function renderFilePreview(job) {
-    const previewItems = job?.preview || [];
-    if (!job || !previewItems.length) {
-      resetFilePreview();
-      return;
-    }
-    const unit = job.unit_label || (job.kind === "text" ? "非空行" : "句");
-    const previewLimit = job.preview_limit || 20;
-    const total = Math.max(job.total_items || 0, previewItems.length);
-    if (job.id !== filePreviewState.jobId) {
-      filePreviewState = {
-        jobId: job.id,
-        items: previewItems.slice(),
-        total,
-        previewLimit,
-        expanded: false,
-        collapsedBox: false,
-        loading: false,
-        unit,
-        kind: job.kind || ""
-      };
-    } else {
-      filePreviewState.total = Math.max(filePreviewState.total, total);
-      filePreviewState.unit = unit;
-      filePreviewState.kind = job.kind || filePreviewState.kind;
-    }
-    syncFilePreviewUI();
-  }
-
-  async function loadMoreJobItems(batchLimit) {
-    const st = filePreviewState;
-    if (!st.jobId || st.loading || st.items.length >= st.total) return;
-    const reqJobId = st.jobId;
+    if (st.loading) return;
     st.loading = true;
-    syncFilePreviewUI();
+    renderJobGrid();
     try {
-      const res = await kernel.getJobItems(reqJobId, {
-        offset: st.items.length,
-        limit: batchLimit
-      });
-      if (filePreviewState.jobId !== reqJobId) return;
-      const seen = new Set(st.items.map(it => it.id));
-      for (const item of res.items || []) {
-        if (!seen.has(item.id)) {
-          seen.add(item.id);
-          st.items.push(item);
+      const res = await kernel.getJobItems(job.id, { offset: st.items.length, limit });
+      const seen = new Set(st.items.map(x => x.id));
+      for (const it of res.items || []) {
+        if (!seen.has(it.id)) {
+          seen.add(it.id);
+          st.items.push(it);
         }
       }
       if (typeof res.total === "number") st.total = Math.max(st.items.length, res.total);
       if (res.unit_label) st.unit = res.unit_label;
     } catch (err) {
-      if (filePreviewState.jobId === reqJobId) {
-        showFileError("載入完整譯文失敗：" + err.message);
-      }
+      showFileError("載入預覽失敗：" + err.message);
     } finally {
-      if (filePreviewState.jobId === reqJobId) {
-        st.loading = false;
-        syncFilePreviewUI();
-      }
+      st.loading = false;
+      renderJobGrid();
     }
   }
 
-  $("filePreviewToggle").onclick = async () => {
-    const st = filePreviewState;
-    if (!st.items.length || st.loading) return;
-    if (st.total <= st.previewLimit) {
-      st.collapsedBox = !st.collapsedBox;
-      syncFilePreviewUI();
-      return;
+  function _toggleCardExpand(job) {
+    let st = expandedJobs.get(job.id);
+    if (!st) {
+      st = { open: false, items: [], total: job.total_items || 0, loading: false, unit: job.unit_label || "句", kind: job.kind || "" };
+      expandedJobs.set(job.id, st);
     }
-    if (st.expanded) {
-      st.expanded = false;
-      syncFilePreviewUI();
-      return;
-    }
-    st.expanded = true;
-    if (st.items.length < st.total) {
-      const remaining = st.total - st.items.length;
-      const batchLimit = st.total <= 500 ? remaining : 200;
-      await loadMoreJobItems(batchLimit);
+    st.open = !st.open;
+    st.kind = job.kind || st.kind;
+    st.unit = job.unit_label || st.unit;
+    if (st.open && !st.items.length && (job.status === "completed" || job.status === "completed_with_errors")) {
+      _loadCardItems(job, 50);
     } else {
-      syncFilePreviewUI();
+      renderJobGrid();
     }
-  };
+  }
 
-  $("filePreviewMore").onclick = () => loadMoreJobItems(200);
+  function renderJobGrid() {
+    const grid = $("fileJobGrid");
+    if (!grid) return;
+    // Keep legacy single-job preview box hidden when using the card grid.
+    if ($("fileProgressBox")) $("fileProgressBox").hidden = true;
+    if ($("fileOutputsBox")) $("fileOutputsBox").hidden = true;
+    if ($("filePreviewBar")) $("filePreviewBar").hidden = true;
+    if ($("filePreviewWrap")) $("filePreviewWrap").hidden = true;
+    if ($("filePreviewMore")) $("filePreviewMore").hidden = true;
 
-  function renderJob(job) {
-    activeJob = job;
-    if (!job) {
-      $("fileProgressBox").hidden = true;
-      $("fileOutputsBox").hidden = true;
-      resetFilePreview();
-      $("fileEmpty").hidden = false;
+    if (!jobsList.length) {
+      grid.hidden = true;
+      grid.replaceChildren();
+      if ($("fileEmpty")) $("fileEmpty").hidden = false;
       write("fileJobBadge", "待機");
       syncFileAvailability();
       return;
     }
-    $("fileEmpty").hidden = true;
-    $("fileProgressBox").hidden = false;
-    write("fileJobBadge", STATUS_LABEL[job.status] || job.status);
-    write("fileStageText", STAGE_LABEL[job.stage] || job.stage);
+    if ($("fileEmpty")) $("fileEmpty").hidden = true;
+    grid.hidden = false;
+    syncFileColsUI();
 
-    const fill = $("fileProgressFill");
-    if (job.progress == null) {
-      fill.classList.add("indeterminate");
-      fill.style.width = "";
-      write("filePctText", "處理中");
-    } else {
-      fill.classList.remove("indeterminate");
-      const pct = Math.max(0, Math.min(100, Math.round(job.progress * 100)));
-      fill.style.width = pct + "%";
-      write("filePctText", pct + "%");
-    }
+    const activeCount = jobsList.filter(j => j.status === "running" || j.status === "uploading" || j.status === "cancelling").length;
+    const queuedCount = jobsList.filter(j => j.status === "queued").length;
+    const doneCount = jobsList.filter(j => j.status === "completed" || j.status === "completed_with_errors").length;
+    const badgeParts = [];
+    if (activeCount) badgeParts.push(`處理中 ${activeCount}`);
+    if (queuedCount) badgeParts.push(`排隊 ${queuedCount}`);
+    if (doneCount) badgeParts.push(`完成 ${doneCount}`);
+    write("fileJobBadge", badgeParts.join(" · ") || `${jobsList.length} 筆`);
 
-    const details = [];
-    const unit = job.unit_label || (job.kind === "text" ? "非空行" : "句");
-    if (job.filename) details.push(job.filename);
-    if (job.detected_encoding && job.detected_encoding !== "audio") details.push("編碼 " + job.detected_encoding);
-    if (job.stage === "transcribe" && job.processed_ms != null) {
-      details.push("已處理 " + timestamp(job.processed_ms) + (job.duration_ms ? " / " + timestamp(job.duration_ms) : ""));
-    }
-    if (job.total_items > 0) details.push(job.current_item + " / " + job.total_items + " " + unit);
-    if (job.total_chars > 0) details.push("共 " + job.total_chars.toLocaleString() + " 字元");
-    if (job.failed_cues > 0) details.push("失敗 " + job.failed_cues + " " + unit + "（已保留原文）");
-    if (job.failed_line_numbers?.length) {
-      const nums = job.failed_line_numbers.slice(0, 10).join("、");
-      details.push("失敗行號：" + nums + (job.failed_line_numbers.length > 10 ? "…" : ""));
-    }
-    if (job.truncated_cues > 0) details.push("可能截斷 " + job.truncated_cues + " " + unit);
-    if (job.elapsed_ms > 0) details.push((job.elapsed_ms / 1000).toFixed(1) + "s");
-    write("fileDetailText", details.join(" · "));
+    const cards = jobsList.map(job => {
+      const exp = expandedJobs.get(job.id);
+      const isOpen = !!exp?.open;
+      const card = document.createElement("article");
+      card.className = isOpen ? "job-card expanded" : "job-card";
 
-    if (job.error) showFileError(job.error);
+      const head = document.createElement("div");
+      head.className = "job-card-head";
+      const title = element("span", job.filename || "未命名檔案");
+      title.className = "job-card-title";
+      const badge = element("span", STATUS_LABEL[job.status] || job.status);
+      badge.className = "job-badge";
+      badge.dataset.status = job.status;
+      head.append(title, badge);
+      card.append(head);
 
-    const outputs = job.outputs || [];
-    $("fileOutputsBox").hidden = !outputs.length;
-    if (outputs.length) {
-      const box = $("fileOutputs");
-      box.replaceChildren();
-      for (const out of outputs) {
-        const a = document.createElement("a");
-        a.href = out.url;
-        a.download = out.filename;
-        a.textContent = out.label;
-        box.append(a);
+      const isActive = ACTIVE_JOB_STATUSES.has(job.status);
+      if (isActive || job.status === "completed" || job.status === "completed_with_errors") {
+        const track = document.createElement("div");
+        track.className = "progress-track";
+        const fill = document.createElement("div");
+        fill.className = "progress-fill";
+        if (job.progress == null && isActive) {
+          fill.classList.add("indeterminate");
+        } else {
+          const pct = Math.max(0, Math.min(100, Math.round((job.progress ?? (job.status === "queued" ? 0 : 1)) * 100)));
+          fill.style.width = pct + "%";
+        }
+        track.append(fill);
+        card.append(track);
       }
-      write("fileOutputDir", job.output_dir ? "輸出位置：" + job.output_dir : "");
-    }
 
-    renderFilePreview(job);
+      const unit = job.unit_label || (job.kind === "text" ? "非空行" : "句");
+      const metaParts = [];
+      if (isActive) metaParts.push(STAGE_LABEL[job.stage] || job.stage);
+      if (job.total_items > 0) metaParts.push(`${job.current_item} / ${job.total_items} ${unit}`);
+      if (job.stage === "transcribe" && job.processed_ms != null) {
+        metaParts.push(timestamp(job.processed_ms) + (job.duration_ms ? " / " + timestamp(job.duration_ms) : ""));
+      }
+      if (job.failed_cues > 0) metaParts.push(`失敗 ${job.failed_cues} ${unit}`);
+      if (job.truncated_cues > 0) metaParts.push(`截斷 ${job.truncated_cues} ${unit}`);
+      if (job.elapsed_ms > 0) metaParts.push(`${(job.elapsed_ms / 1000).toFixed(1)}s`);
+      if (job.error) metaParts.push(job.error);
+      if (metaParts.length) {
+        const metaEl = element("div", metaParts.join(" · "));
+        metaEl.className = "tr-meta";
+        card.append(metaEl);
+      }
+
+      const outputs = job.outputs || [];
+      if (outputs.length) {
+        const dlRow = document.createElement("div");
+        dlRow.className = "job-dl-row";
+        for (const out of outputs) {
+          const dlBtn = element("button", out.label);
+          dlBtn.type = "button";
+          dlBtn.className = "job-dl-btn";
+          dlBtn.title = "選擇資料夾儲存 " + out.filename;
+          dlBtn.onclick = () => saveUrlWithPicker(out.url, out.filename);
+          dlRow.append(dlBtn);
+        }
+        card.append(dlRow);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "job-card-actions";
+      const leftBtns = document.createElement("div");
+      leftBtns.className = "row";
+      leftBtns.style.gap = "6px";
+
+      const canPreview = job.status === "completed" || job.status === "completed_with_errors";
+      if (canPreview) {
+        const chevBtn = document.createElement("button");
+        chevBtn.type = "button";
+        chevBtn.className = "outline job-chev";
+        chevBtn.setAttribute("aria-expanded", String(isOpen));
+        chevBtn.append(element("span", isOpen ? "收合預覽" : "展開預覽"));
+        const svg = document.createElement("span");
+        svg.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+        chevBtn.append(svg.firstChild);
+        chevBtn.onclick = () => _toggleCardExpand(job);
+        leftBtns.append(chevBtn);
+
+        const openDirBtn = element("button", "開啟資料夾");
+        openDirBtn.type = "button";
+        openDirBtn.className = "outline";
+        openDirBtn.style.minHeight = "28px";
+        openDirBtn.style.height = "28px";
+        openDirBtn.style.fontSize = "12px";
+        openDirBtn.onclick = async () => {
+          try { await kernel.openJobFolder(job.id); }
+          catch (err) { toast("開啟資料夾失敗：" + err.message); }
+        };
+        leftBtns.append(openDirBtn);
+      }
+
+      actions.append(leftBtns);
+      if (isActive && job.id) {
+        const cBtn = element("button", job.status === "cancelling" ? "清理中…" : "取消");
+        cBtn.type = "button";
+        cBtn.className = "outline";
+        cBtn.style.minHeight = "28px";
+        cBtn.style.height = "28px";
+        cBtn.style.fontSize = "12px";
+        cBtn.disabled = job.status === "cancelling";
+        cBtn.onclick = async () => {
+          try {
+            await kernel.cancelJob(job.id);
+            await refreshJobsNow();
+          } catch (err) { showFileError("取消失敗：" + err.message); }
+        };
+        actions.append(cBtn);
+      }
+      card.append(actions);
+
+      if (isOpen && exp) {
+        const pBox = document.createElement("div");
+        pBox.className = "job-preview-box";
+        if (exp.items.length) {
+          pBox.append(element("span", `預覽譯文（已載入 ${exp.items.length} / ${exp.total || exp.items.length} ${exp.unit}）`));
+          pBox.lastChild.className = "tr-meta";
+          pBox.append(_buildPreviewTableEl(exp.items, exp.kind));
+          if (exp.total > exp.items.length) {
+            const rem = exp.total - exp.items.length;
+            const moreBtn = element("button", exp.loading ? "載入中…" : `▾ 載入更多（剩餘 ${rem} ${exp.unit}）`);
+            moreBtn.type = "button";
+            moreBtn.className = "outline file-preview-more";
+            moreBtn.disabled = exp.loading;
+            moreBtn.onclick = () => _loadCardItems(job, 200);
+            pBox.append(moreBtn);
+          }
+        } else {
+          const loadingEl = element("div", exp.loading ? "正在載入譯文預覽…" : "目前無可預覽內容。");
+          loadingEl.className = "tr-meta";
+          pBox.append(loadingEl);
+        }
+        card.append(pBox);
+      }
+
+      return card;
+    });
+    grid.replaceChildren(...cards);
     syncFileAvailability();
   }
 
-  function scheduleJobPoll(jobId) {
+  async function refreshJobsNow() {
+    if (file || !available()) return;
+    try {
+      const data = await kernel.listJobs();
+      jobsList = Array.isArray(data.jobs) ? data.jobs : [];
+      activeJob = jobsList.find(j => ACTIVE_JOB_STATUSES.has(j.status)) || null;
+      renderJobGrid();
+      if (_hasActiveServerJobs()) {
+        scheduleJobsPoll();
+      } else {
+        clearTimeout(jobPollTimer);
+        jobPollTimer = null;
+        controls();
+      }
+    } catch (err) {
+      if (_hasActiveServerJobs()) {
+        jobPollTimer = setTimeout(() => refreshJobsNow(), 2000);
+      }
+    }
+  }
+
+  function scheduleJobsPoll() {
     clearTimeout(jobPollTimer);
     jobPollTimer = setTimeout(async () => {
-      if (!jobId) return;
-      try {
-        const data = await kernel.getJob(jobId);
-        renderJob(data);
-        if (ACTIVE_JOB_STATUSES.has(data.status)) {
-          scheduleJobPoll(jobId);
-        } else {
-          controls();
-          if (data.status === "completed") toast("檔案翻譯完成，可下載成品");
-          else if (data.status === "completed_with_errors") toast("檔案翻譯完成（部分句失敗已保留原文）");
-          else if (data.status === "cancelled") toast("已取消檔案翻譯任務");
-        }
-      } catch (err) {
-        if (err.status === 404) {
-          clearTimeout(jobPollTimer);
-          jobPollTimer = null;
-          renderJob(null);
-          showFileError("找不到任務（內核可能已重啟），請重新上傳。");
-          controls();
-          return;
-        }
-        showFileError("查詢任務進度失敗：" + err.message);
-        jobPollTimer = setTimeout(() => scheduleJobPoll(jobId), 2000);
+      const prevActive = new Set(jobsList.filter(j => ACTIVE_JOB_STATUSES.has(j.status)).map(j => j.id));
+      await refreshJobsNow();
+      const finished = jobsList.filter(j => prevActive.has(j.id) && (j.status === "completed" || j.status === "completed_with_errors"));
+      if (finished.length === 1) {
+        toast(`完成：${finished[0].filename}`);
+      } else if (finished.length > 1) {
+        toast(`已完成 ${finished.length} 個檔案翻譯`);
       }
     }, 800);
+  }
+
+  async function maybeSyncOverlayPrefs() {
+    if (syncedOverlayPrefs || file || !available() || typeof kernel.getOverlayPrefs !== "function") return;
+    syncedOverlayPrefs = true;
+    try {
+      const prefs = await kernel.getOverlayPrefs();
+      if (prefs && typeof prefs === "object") {
+        if (prefs.style === "cinema" || prefs.style === "card") subStyle = prefs.style;
+        if (prefs.theme === "cyan_yellow" || prefs.theme === "yellow_white") subTheme = prefs.theme;
+        if (typeof prefs.original_first === "boolean") subOrder = prefs.original_first ? "ja_first" : "zh_first";
+        applySubAppearanceToPreview();
+      }
+    } catch { /* Non-fatal */ }
   }
 
   async function maybeRecoverActiveJob() {
     if (recoveredJobs || file || !available()) return;
     recoveredJobs = true;
-    try {
-      const candidate = health?.job?.id ? health.job : (await kernel.listJobs()).jobs?.[0];
-      if (candidate?.id && ACTIVE_JOB_STATUSES.has(candidate.status)) {
-        const full = await kernel.getJob(candidate.id);
-        renderJob(full);
-        scheduleJobPoll(full.id);
-      }
-    } catch { /* Non-fatal recovery check */ }
+    maybeSyncOverlayPrefs();
+    await refreshJobsNow();
   }
 
   $("fileDrop").onclick = () => $("fileInput").click();
@@ -1295,71 +1542,77 @@
       $("fileInput").click();
     }
   };
-  $("fileInput").onchange = () => pickFile($("fileInput").files?.[0]);
+  $("fileInput").onchange = () => {
+    pickFiles($("fileInput").files);
+    $("fileInput").value = "";
+  };
   $("fileDrop").ondragover = event => { event.preventDefault(); $("fileDrop").classList.add("drag"); };
   $("fileDrop").ondragleave = () => $("fileDrop").classList.remove("drag");
   $("fileDrop").ondrop = event => {
     event.preventDefault();
     $("fileDrop").classList.remove("drag");
-    pickFile(event.dataTransfer?.files?.[0]);
+    pickFiles(event.dataTransfer?.files);
   };
 
   $("fileStart").onclick = async () => {
-    if (!pickedFile || fileUploading) return;
+    if (!pickedFiles.length || fileUploading) return;
     const busyMode = globalBusyMode();
-    if (busyMode !== "idle") {
+    if (busyMode === "live" || busyMode === "translate") {
       showFileError(busyReason(busyMode));
       return;
     }
     showFileError("");
+    const fileModeVal = $("fileMode").value;
+    const expectedSig = fileModeVal === "live"
+      ? (health?.translator?.live_endpoint_sig || "")
+      : (health?.translator?.quality_endpoint_sig || "");
+    if (!expectedSig) {
+      kernel.retry();
+      showFileError("正在同步最新模型端點狀態，請稍候再按開始。");
+      return;
+    }
+    const batch = pickedFiles.slice();
+    pickedFiles = [];
+    pickedFile = null;
     fileUploading = true;
     fileUploadAbort = new AbortController();
-    renderJob({
-      id: "",
-      filename: pickedFile.name,
-      status: "uploading",
-      stage: "upload",
-      progress: null,
-      outputs: [],
-      preview: []
-    });
+    renderPickedFiles();
     controls();
-    const reqId = (crypto?.randomUUID ? crypto.randomUUID().replace(/-/g, "").slice(0, 16) : String(Date.now()) + Math.random().toString(16).slice(2, 8));
+    const errs = [];
+    let queuedOk = 0;
     try {
-      const params = {
-        filename: pickedFile.name,
-        mode: $("fileMode").value,
-        asr_mode: $("fileAsrMode").value,
-        use_glossary: String($("fileUseGlossary").checked),
-        encoding: $("fileEncoding").value,
-        client_request_id: reqId
-      };
-      const created = await kernel.uploadJob(pickedFile, params, { signal: fileUploadAbort.signal });
-      fileUploading = false;
-      fileUploadAbort = null;
-      renderJob(created);
-      if (ACTIVE_JOB_STATUSES.has(created.status)) scheduleJobPoll(created.id);
-      controls();
-    } catch (err) {
-      fileUploading = false;
-      fileUploadAbort = null;
-      if (err.timedOut && !err.aborted) {
+      for (const f of batch) {
+        if (fileUploadAbort.signal.aborted) break;
+        const reqId = (crypto?.randomUUID ? crypto.randomUUID().replace(/-/g, "").slice(0, 16) : String(Date.now()) + Math.random().toString(16).slice(2, 8));
         try {
-          const list = await kernel.listJobs();
-          const found = (list.jobs || []).find(j => j.client_request_id === reqId);
-          if (found?.id) {
-            const full = await kernel.getJob(found.id);
-            renderJob(full);
-            if (ACTIVE_JOB_STATUSES.has(full.status)) scheduleJobPoll(full.id);
-            toast("已接回背景進行中的任務");
-            controls();
-            return;
+          const params = {
+            filename: f.name,
+            mode: fileModeVal,
+            asr_mode: $("fileAsrMode").value,
+            use_glossary: String($("fileUseGlossary").checked),
+            encoding: $("fileEncoding").value,
+            client_request_id: reqId,
+            expected_endpoint_sig: expectedSig
+          };
+          await kernel.uploadJob(f, params, { signal: fileUploadAbort.signal });
+          queuedOk++;
+          await refreshJobsNow();
+        } catch (err) {
+          if (err.aborted) break;
+          if (err.status === 409 && /其他視窗變更/.test(err.message || "")) {
+            kernel.retry();
+            errs.push(`${f.name}：${err.message}`);
+            break;
           }
-        } catch { /* Fall through to standard error display */ }
+          errs.push(`${f.name}：${err.message}`);
+        }
       }
-      renderJob(null);
-      if (!err.aborted) showFileError("建立任務失敗：" + err.message);
-      else toast("已取消上傳");
+      if (queuedOk > 0) toast(queuedOk === 1 ? "已加入翻譯任務" : `已將 ${queuedOk} 個檔案加入背景排隊`);
+      if (errs.length) showFileError(errs.join("　"));
+    } finally {
+      fileUploading = false;
+      fileUploadAbort = null;
+      await refreshJobsNow();
       controls();
     }
   };
@@ -1367,17 +1620,70 @@
   $("fileCancel").onclick = async () => {
     if (fileUploading && fileUploadAbort) {
       fileUploadAbort.abort();
-      return;
-    }
-    if (!activeJob?.id) return;
-    try {
-      const updated = await kernel.cancelJob(activeJob.id);
-      renderJob(updated);
-      scheduleJobPoll(updated.id);
-    } catch (err) {
-      showFileError("取消任務失敗：" + err.message);
+      toast("已中止上傳批次");
     }
   };
+
+  if ($("fileCancelAll")) {
+    $("fileCancelAll").onclick = async () => {
+      if (fileUploading && fileUploadAbort) fileUploadAbort.abort();
+      try {
+        await kernel.cancelAllJobs();
+        toast("已取消全部排隊與進行中的任務");
+        await refreshJobsNow();
+      } catch (err) {
+        showFileError("全部取消失敗：" + err.message);
+      }
+    };
+  }
+
+  if ($("fileSaveAllDir")) {
+    $("fileSaveAllDir").onclick = async () => {
+      const allOuts = [];
+      for (const job of jobsList) {
+        for (const out of job.outputs || []) allOuts.push(out);
+      }
+      if (!allOuts.length) return;
+      if (typeof window.showDirectoryPicker !== "function") {
+        toast("此視窗不支援資料夾批次寫入，請逐一點擊下載按鈕。");
+        return;
+      }
+      let dirHandle;
+      try {
+        dirHandle = await window.showDirectoryPicker({ id: "pt-batch-dir", mode: "readwrite" });
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        toast("無法開啟資料夾選擇器：" + (err.message || err));
+        return;
+      }
+      const usedNames = new Map();
+      let savedCount = 0;
+      const errors = [];
+      for (const out of allOuts) {
+        let name = out.filename || "output.txt";
+        const count = usedNames.get(name) || 0;
+        usedNames.set(name, count + 1);
+        if (count > 0) {
+          const dot = name.lastIndexOf(".");
+          name = dot >= 0 ? `${name.slice(0, dot)} (${count})${name.slice(dot)}` : `${name} (${count})`;
+        }
+        try {
+          const resp = await fetch(out.url, { cache: "no-store", mode: "same-origin" });
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          const blob = await resp.blob();
+          const fh = await dirHandle.getFileHandle(name, { create: true });
+          const w = await fh.createWritable();
+          await w.write(blob);
+          await w.close();
+          savedCount++;
+        } catch (err) {
+          errors.push(`${name}: ${err.message || err}`);
+        }
+      }
+      if (savedCount > 0) toast(`已將 ${savedCount} 個成品存至「${dirHandle.name}」`);
+      if (errors.length) showFileError("部分檔案儲存失敗：" + errors.join("　"));
+    };
+  }
 
   function renderGlossary() {
     const entries = Object.entries(glossDraft);
@@ -1445,6 +1751,7 @@
       ({ api, ws } = connection);
       if (api !== "online") health = null;
       controls();
+      if (typeof syncPerfDock === "function") syncPerfDock();
     },
     onStatus(status) {
       if ((status.starting && !live.starting) || (!status.running && live.running)) {
@@ -1465,14 +1772,29 @@
   let actionId = 0;
   $("start").onclick = async () => {
     if ($("start").disabled) return;
+    const action = active() ? "stop" : "start";
+    let startPayload;
+    if (action === "start") {
+      const liveSig = health?.translator?.live_endpoint_sig || "";
+      if (!liveSig) {
+        kernel.retry();
+        failure = "正在同步最新模型端點狀態，請稍候再按開始收音。";
+        controls();
+        return;
+      }
+      startPayload = { expected_endpoint_sig: liveSig };
+    }
     const id = ++actionId;
-    pending = active() ? "stop" : "start";
+    pending = action;
     if (pending === "start" && current === demo) show(latest);
     failure = "";
     controls();
     try {
-      await kernel[pending]();
+      await (action === "start" ? kernel.start(startPayload) : kernel.stop());
     } catch (error) {
+      if (error.status === 409 && /其他視窗變更/.test(error.message || "")) {
+        kernel.retry();
+      }
       if (id === actionId) failure = (pending === "start" ? "無法開始收音：" : "無法停止收音：") + error.message;
     } finally {
       if (id === actionId) {
@@ -1613,6 +1935,14 @@
     }
   }
 
+  function _syncTestButtonLabel() {
+    const btn = $("provTest");
+    if (!btn) return;
+    const p = provState.profiles.find(x => x.id === provEditingId);
+    const label = ($("provName")?.value?.trim()) || p?.name || p?.id || "連線";
+    btn.textContent = "測試 " + label;
+  }
+
   function _renderProviderForm(id) {
     provEditingId = id;
     const p = provState.profiles.find(x => x.id === id) || provState.profiles[0];
@@ -1630,6 +1960,7 @@
     $("provApiKey").value = _hasValidPendingKey(p, p.kind, p.base_url) ? p._pending_api_key : "";
     $("provClearKey").checked = !!p._clear_key;
     _refreshProvKeyStatus(p);
+    _syncTestButtonLabel();
     $("provTestResult").hidden = true;
   }
 
@@ -1690,21 +2021,25 @@
       _refreshProvKeyStatus(p);
     });
   }
-  if ($("provLiveSelect")) $("provLiveSelect").addEventListener("change", _updateProvPrivacyWarn);
+  if ($("provName")) {
+    $("provName").addEventListener("input", _syncTestButtonLabel);
+  }
+  if ($("provLiveSelect")) {
+    $("provLiveSelect").addEventListener("change", () => {
+      _updateProvPrivacyWarn();
+      const adv = $("provAdvanced");
+      if (adv && !adv.open) {
+        _commitCurrentProfileEdits();
+        _renderProviderForm($("provLiveSelect").value);
+      }
+    });
+  }
   if ($("provQualitySelect")) {
     $("provQualitySelect").addEventListener("change", () => {
       _updateProvPrivacyWarn();
       const adv = $("provAdvanced");
-      const cur = provState.profiles.find(x => x.id === provEditingId);
-      const hasUnsaved = !!(
-        cur && (
-          cur._pending_api_key ||
-          cur._clear_key ||
-          _normUrlForCompare($("provUrl")?.value) !== cur._orig_base_url ||
-          $("provKind")?.value !== cur._orig_kind
-        )
-      );
-      if (adv && !adv.open && !hasUnsaved) {
+      if (adv && !adv.open) {
+        _commitCurrentProfileEdits();
         _renderProviderForm($("provQualitySelect").value);
       }
     });
@@ -1776,17 +2111,18 @@
           key_mode: keyMode,
           api_key: keyMode === "override" ? p._pending_api_key : undefined
         });
+        const targetLabel = p.name || p.id;
         if (res.ok) {
           box.className = "prov-test ok";
           const ttft = res.ttft_ms != null ? ` / TTFT ${res.ttft_ms} ms` : "";
-          box.textContent = `連線成功（${res.latency_ms} ms${ttft}）｜試譯：こんにちは。 → ${res.sample_output}`;
+          box.textContent = `[${targetLabel}] 連線成功（${res.latency_ms} ms${ttft}）｜試譯：こんにちは。 → ${res.sample_output}`;
         } else {
           box.className = "prov-test err";
-          box.textContent = "連線失敗：" + (res.error || "未知錯誤");
+          box.textContent = `[${targetLabel}] 連線失敗：` + (res.error || "未知錯誤");
         }
       } catch (err) {
         box.className = "prov-test err";
-        box.textContent = "測試失敗：" + err.message;
+        box.textContent = `[${p.name || p.id}] 測試失敗：` + err.message;
       }
     };
   }
@@ -1833,14 +2169,157 @@
     };
   }
 
+  // --- Bottom-Right Dual Speedometer Telemetry HUD (All 3 Tabs, Collapsible) ---
+  const PERF_ARC_LEN = 119.38;
+  const PERF_MAX_CPS = 80;
+  let perfTimer = null;
+  let perfBusy = false;
+  let perfCollapsed = false;
+  try {
+    perfCollapsed = localStorage.getItem("pt-perf-collapsed") === "1";
+  } catch { /* ignore */ }
+
+  function _setGauge(arcId, needleId, ratio) {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
+    const arc = $(arcId);
+    if (arc && arc.style) {
+      arc.style.strokeDashoffset = String(PERF_ARC_LEN * (1 - clamped));
+    }
+    const needle = $(needleId);
+    if (needle && needle.style) {
+      const deg = -90 + clamped * 180;
+      needle.style.transform = `rotate(${deg.toFixed(1)}deg)`;
+    }
+  }
+
+  function applyPerfCollapsed() {
+    const dock = $("perfDock");
+    if (!dock) return;
+    dock.classList.toggle("collapsed", perfCollapsed);
+  }
+
+  function renderPerfDock(data) {
+    const dock = $("perfDock");
+    if (!dock) return;
+    const speed = data?.speed || {};
+    const gpu = data?.gpu || {};
+    const cps = Number(speed.chars_per_sec) || 0;
+    const lastCps = speed.last_chars_per_sec != null ? Number(speed.last_chars_per_sec) : null;
+    const ttft = speed.ttft_ms != null ? Math.round(Number(speed.ttft_ms)) : null;
+
+    _setGauge("perfSpeedArc", "perfSpeedNeedle", cps / PERF_MAX_CPS);
+    if ($("perfSpeedVal")) $("perfSpeedVal").textContent = cps > 0 ? (cps >= 10 ? String(Math.round(cps)) : cps.toFixed(1)) : "0";
+    if ($("perfSpeedSub")) {
+      if (ttft != null && cps > 0) $("perfSpeedSub").textContent = `首字 ${ttft} ms`;
+      else if (lastCps != null && lastCps > 0) $("perfSpeedSub").textContent = `上次 ${lastCps >= 10 ? Math.round(lastCps) : lastCps.toFixed(1)} 字/s`;
+      else $("perfSpeedSub").textContent = "待機";
+    }
+    if ($("perfModelName")) {
+      $("perfModelName").textContent = speed.provider_name || health?.translator?.active_model || "";
+    }
+
+    let gpuPct = null;
+    let gpuSub = "VRAM —";
+    if (gpu.available && typeof gpu.gpu_util_pct === "number") {
+      gpuPct = gpu.gpu_util_pct;
+      const usedG = (Number(gpu.vram_used_mb || 0) / 1024).toFixed(1);
+      const totalG = (Number(gpu.vram_total_mb || 0) / 1024).toFixed(1);
+      const tempPart = gpu.temp_c != null ? ` · ${gpu.temp_c}°C` : "";
+      gpuSub = `${usedG}/${totalG}G${tempPart}`;
+    } else if (Array.isArray(speed.vram_status) && speed.vram_status.length > 0) {
+      gpuPct = Number(speed.vram_status[0].gpu_pct) || 0;
+      gpuSub = `模型 ${gpuPct}% GPU`;
+    }
+
+    _setGauge("perfGpuArc", "perfGpuNeedle", gpuPct != null ? gpuPct / 100 : 0);
+    if ($("perfGpuVal")) $("perfGpuVal").textContent = gpuPct != null ? String(Math.round(gpuPct)) : "—";
+    if ($("perfGpuSub")) $("perfGpuSub").textContent = gpuSub;
+    const gpuArc = $("perfGpuArc");
+    if (gpuArc?.classList) {
+      gpuArc.classList.toggle("gpu-ok", gpuPct == null || gpuPct < 70);
+      gpuArc.classList.toggle("gpu-warn", gpuPct != null && gpuPct >= 70 && gpuPct < 90);
+      gpuArc.classList.toggle("gpu-hot", gpuPct != null && gpuPct >= 90);
+    }
+    const dotState = speed.busy_mode ? "live" : available() ? "ok" : "error";
+    if ($("perfStatusDot")?.dataset) $("perfStatusDot").dataset.state = dotState;
+    if ($("perfPillDot")?.dataset) $("perfPillDot").dataset.state = dotState;
+    if ($("perfPillText")) {
+      const spTxt = cps > 0 ? `${Math.round(cps)} 字/s` : "0 字/s";
+      const gpTxt = gpuPct != null ? `GPU ${Math.round(gpuPct)}%` : "GPU —";
+      $("perfPillText").textContent = `${spTxt} · ${gpTxt}`;
+    }
+  }
+
+  function stopPerfPolling() {
+    clearTimeout(perfTimer);
+    perfTimer = null;
+  }
+
+  async function pollTelemetryNow() {
+    if (perfBusy || file || document.hidden || !available() || typeof kernel.getTelemetry !== "function") {
+      return;
+    }
+    perfBusy = true;
+    try {
+      const data = await kernel.getTelemetry();
+      renderPerfDock(data);
+    } catch { /* Non-fatal telemetry miss */ }
+    finally {
+      perfBusy = false;
+      if (!file && !document.hidden && available()) {
+        clearTimeout(perfTimer);
+        perfTimer = setTimeout(pollTelemetryNow, 1200);
+      }
+    }
+  }
+
+  function syncPerfDock() {
+    const dock = $("perfDock");
+    if (!dock) return;
+    dock.hidden = file;
+    applyPerfCollapsed();
+    if (!file && !document.hidden && available()) {
+      if (!perfTimer && !perfBusy) pollTelemetryNow();
+    } else {
+      stopPerfPolling();
+    }
+  }
+
+  if ($("perfToggleBtn")) {
+    $("perfToggleBtn").onclick = () => {
+      perfCollapsed = true;
+      try { localStorage.setItem("pt-perf-collapsed", "1"); } catch { /* ignore */ }
+      applyPerfCollapsed();
+    };
+  }
+  if ($("perfPill")) {
+    $("perfPill").onclick = () => {
+      perfCollapsed = false;
+      try { localStorage.setItem("pt-perf-collapsed", "0"); } catch { /* ignore */ }
+      applyPerfCollapsed();
+      pollTelemetryNow();
+    };
+  }
+  document.addEventListener("visibilitychange", () => syncPerfDock());
+
   $("retry").onclick = () => {
     if (file) return window.open("http://127.0.0.1:18765/control/", "_blank", "noopener");
     failure = "";
     kernel.retry();
     controls();
+    syncPerfDock();
   };
-  window.addEventListener("pagehide", () => kernel.disconnect());
-  window.addEventListener("pageshow", event => { if (event.persisted) kernel.connect(); });
+  window.addEventListener("pagehide", () => {
+    stopPerfPolling();
+    kernel.disconnect();
+  });
+  window.addEventListener("pageshow", event => {
+    if (event.persisted) {
+      kernel.connect();
+      syncPerfDock();
+    }
+  });
   controls();
   kernel.connect();
+  syncPerfDock();
 })();

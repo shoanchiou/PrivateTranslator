@@ -16,7 +16,7 @@ import numpy as np
 from core import update_config
 from core.asr import ASREngine
 from core.audio import LoopbackCapture
-from core.translator import Translator, TranslatorBusyError
+from core.translator import EndpointMismatchError, Translator, TranslatorBusyError
 from core.vad import AudioSegment, BoundedSegmentQueue, SileroVAD
 
 logger = logging.getLogger(__name__)
@@ -480,7 +480,7 @@ class LivePipeline:
             logger.error("Tearing down live pipeline after fatal capture error: %s", msg)
             await self._stop_locked(preserve_error=msg)
 
-    async def start(self) -> dict:
+    async def start(self, expected_endpoint_sig: str | None = None) -> dict:
         # Capture generation BEFORE waiting on _control_lock so an earlier/concurrent stop cancels cleanly.
         req_gen = self._stop_gen
         async with self._control_lock:
@@ -495,6 +495,11 @@ class LivePipeline:
                 self._stale_capture = None
 
             token = self.translator.acquire_session("live")
+            if expected_endpoint_sig is not None:
+                actual_sig = self.translator.get_profile_for_mode("live").endpoint_signature()
+                if actual_sig != expected_endpoint_sig:
+                    self.translator.release_session(token)
+                    raise EndpointMismatchError("即時字幕模型端點已在其他視窗變更，請重新整理後再開始收音")
             self._session_token = token
 
             loop = asyncio.get_running_loop()

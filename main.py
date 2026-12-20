@@ -54,6 +54,19 @@ def _ensure_stdio_for_pythonw() -> None:
         sys.stderr = handle
 
 
+def _show_startup_error_box(message: str, quiet: bool = False) -> None:
+    """Show a native Win32 error dialog before Qt exists so pythonw.exe never fails silently."""
+    if quiet or sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        user32.MessageBoxW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+        user32.MessageBoxW.restype = ctypes.c_int
+        user32.MessageBoxW(None, message, "PrivateTranslator", 0x10)
+    except Exception as exc:
+        logger.debug("MessageBoxW warning: %r", exc)
+
+
 def _build_tray_icon() -> QIcon:
     ico_path = get_icon_path()
     if ico_path.is_file():
@@ -158,6 +171,8 @@ class ApplicationController(QObject):
     show_overlay_requested = Signal()
     hide_overlay_requested = Signal()
     quit_requested = Signal()
+    set_click_through_requested = Signal(bool)
+    apply_overlay_prefs_requested = Signal(dict)
     tray_message_requested = Signal(str, str, object)
 
     def __init__(
@@ -172,17 +187,24 @@ class ApplicationController(QObject):
         self._overlay = overlay
         self._base_url = base_url
         self._overlay_visible = bool(overlay.isVisible())
+        self._click_through = False
+        self._prefs_snapshot = overlay.get_prefs() if hasattr(overlay, "get_prefs") else {}
         self._quitting = False
         self._hint_shown = False
+        self._lock_hint_shown = False
         self._last_open_console_ts = 0.0
 
         self.show_overlay_requested.connect(self._on_show_overlay)
         self.hide_overlay_requested.connect(self._on_hide_overlay)
         self.quit_requested.connect(self.request_quit)
+        self.set_click_through_requested.connect(self._on_set_click_through)
+        self.apply_overlay_prefs_requested.connect(self._on_apply_overlay_prefs)
         self.tray_message_requested.connect(self._show_tray_message)
 
         overlay.visibility_changed.connect(self._on_visibility_changed)
         overlay.hidden_by_user.connect(self._on_hidden_by_user)
+        if hasattr(overlay, "click_through_changed"):
+            overlay.click_through_changed.connect(self._on_click_through_changed)
 
         self._tray = QSystemTrayIcon(app_icon, qt_app)
         self._tray.setToolTip("PrivateTranslator")
@@ -199,6 +221,11 @@ class ApplicationController(QObject):
 
         self._toggle_action = menu.addAction("顯示／隱藏字幕浮窗")
         self._toggle_action.triggered.connect(self._toggle_overlay)
+
+        self._click_through_action = menu.addAction("鎖定字幕（滑鼠穿透）")
+        self._click_through_action.setCheckable(True)
+        self._click_through_action.setChecked(self._click_through)
+        self._click_through_action.triggered.connect(self._on_set_click_through)
 
         stop_live_action = menu.addAction("停止即時翻譯")
         stop_live_action.triggered.connect(self._stop_live_async)
@@ -219,13 +246,23 @@ class ApplicationController(QObject):
 
         self._tray.setContextMenu(menu)
         self._tray.activated.connect(self._on_tray_activated)
-        if QSystemTrayIcon.isSystemTrayAvailable():
-            self._tray.show()
+        self._tray.show()
+
+        def _apply_prefs_cb(prefs: dict) -> dict:
+            merged = dict(self._prefs_snapshot)
+            merged.update(prefs)
+            self._prefs_snapshot = merged
+            self.apply_overlay_prefs_requested.emit(dict(prefs))
+            return dict(merged)
 
         fastapi_app.state.overlay_callbacks = {
             "show": self.show_overlay_requested.emit,
             "hide": self.hide_overlay_requested.emit,
             "is_visible": lambda: self._overlay_visible,
+            "is_click_through": lambda: self._click_through,
+            "set_click_through": self.set_click_through_requested.emit,
+            "get_prefs": lambda: dict(self._prefs_snapshot),
+            "apply_prefs": _apply_prefs_cb,
         }
 
     def _show_tray_message(
@@ -307,6 +344,30 @@ class ApplicationController(QObject):
             name="tray-open-console",
         ).start()
 
+    def _on_click_through_changed(self, locked: bool) -> None:
+        self._click_through = bool(locked)
+        self._prefs_snapshot["click_through"] = self._click_through
+        blocked = self._click_through_action.blockSignals(True)
+        self._click_through_action.setChecked(self._click_through)
+        self._click_through_action.blockSignals(blocked)
+        if self._click_through and not self._lock_hint_shown:
+            self._lock_hint_shown = True
+            self._show_tray_message(
+                "PrivateTranslator",
+                "已開啟滑鼠穿透鎖定；要解鎖請對右下角系統匣圖示按右鍵取消勾選「鎖定字幕（滑鼠穿透）」。",
+                QSystemTrayIcon.MessageIcon.Information,
+            )
+
+    def _on_set_click_through(self, locked: bool) -> None:
+        if hasattr(self._overlay, "set_click_through"):
+            self._overlay.set_click_through(bool(locked))
+        else:
+            self._on_click_through_changed(bool(locked))
+
+    def _on_apply_overlay_prefs(self, prefs: dict) -> None:
+        if hasattr(self._overlay, "apply_prefs"):
+            self._prefs_snapshot = self._overlay.apply_prefs(prefs, persist=False)
+
     def _on_visibility_changed(self, visible: bool) -> None:
         self._overlay_visible = bool(visible)
 
@@ -382,6 +443,7 @@ def main(argv: list[str] | None = None) -> int:
     _ensure_stdio_for_pythonw()
     set_windows_app_id()
     args = _parse_args(sys.argv[1:] if argv is None else argv)
+    quiet_startup = bool(args.no_overlay and not args.open_console)
 
     cfg = load_config()
     srv_cfg = cfg.get("server", {})
@@ -396,7 +458,13 @@ def main(argv: list[str] | None = None) -> int:
     if already_exists:
         _release_mutex(mutex_handle)
         if not _wait_for_health(base_url, timeout_sec=8.0):
+            msg = (
+                f"PrivateTranslator 無法啟動。\n\n"
+                f"本機服務埠 {port} 已被其他程序使用，或舊版服務尚未結束。\n"
+                f"請先從右下角系統匣結束舊版後再試一次。"
+            )
             logger.error("Existing instance mutex held on port %d, but /health is unreachable", port)
+            _show_startup_error_box(msg, quiet=quiet_startup)
             return 1
         if not args.no_overlay:
             try:
@@ -438,9 +506,15 @@ def main(argv: list[str] | None = None) -> int:
             expected_instance_id=expected_instance_id,
             server_thread=server_thread,
         ):
+            msg = (
+                f"PrivateTranslator 無法啟動本機服務。\n\n"
+                f"埠 {port} 可能已被舊版或其他程式占用，或啟動逾時。\n"
+                f"請從右下角系統匣結束舊版後再試一次（詳細紀錄位於 %LOCALAPPDATA%\\PrivateTranslator\\app.log）。"
+            )
             logger.error("Local API server did not become healthy at %s", base_url)
             server.should_exit = True
             server_thread.join(timeout=5.0)
+            _show_startup_error_box(msg, quiet=quiet_startup)
             return 1
 
         qt_app = QApplication(sys.argv)

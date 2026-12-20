@@ -28,6 +28,7 @@ from core.subtitles import (
     render_document,
 )
 from core.translator import (
+    EndpointMismatchError,
     ModelSwitchError,
     Translator,
     TranslatorFatalError,
@@ -42,13 +43,14 @@ ALL_EXTS = MEDIA_EXTS | SUBTITLE_EXTS | TEXT_EXTS
 
 MAX_TEXT_BYTES = 20 * 1024 * 1024
 MAX_MEDIA_BYTES = 2 * 1024 * 1024 * 1024
-MAX_JOBS_MEMORY = 30
+MAX_JOBS_MEMORY = 50
+MAX_QUEUED_JOBS = 20
 UPLOAD_CHUNK_TIMEOUT_SEC = 30.0
 PREVIEW_LIMIT = 20
 ERROR_LOG_LIMIT = 20
 MIN_FREE_DISK_BYTES = 64 * 1024 * 1024
 
-ACTIVE_STATUSES = frozenset({"uploading", "running", "cancelling"})
+ACTIVE_STATUSES = frozenset({"uploading", "queued", "running", "cancelling"})
 TERMINAL_STATUSES = frozenset({"completed", "completed_with_errors", "cancelled", "failed"})
 
 _SAFE_STEM_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
@@ -92,6 +94,7 @@ class JobRecord:
     output_dir: str
     created_at: float
     client_request_id: str | None = None
+    expected_endpoint_sig: str | None = None
     total_chars: int = 0
     preview_limit: int = PREVIEW_LIMIT
     unit_label: str = "句"
@@ -151,6 +154,8 @@ class JobRecord:
             "client_request_id": self.client_request_id,
             "elapsed_ms": elapsed_ms,
             "error": self.error,
+            "output_dir": self.output_dir,
+            "outputs": self.outputs,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -159,8 +164,6 @@ class JobRecord:
             {
                 "encoding": self.encoding,
                 "detected_encoding": self.detected_encoding,
-                "output_dir": self.output_dir,
-                "outputs": self.outputs,
                 "preview": self.preview,
                 "errors": self.errors,
             }
@@ -169,7 +172,7 @@ class JobRecord:
 
 
 class JobManager:
-    """Manages a single active file-translation job in memory with disk outputs under output/{job_id}/."""
+    """Manages a FIFO batch queue of file-translation jobs with disk outputs under output/{job_id}/."""
 
     def __init__(
         self,
@@ -185,8 +188,28 @@ class JobManager:
         self._jobs: dict[str, JobRecord] = {}
         self._active_job_id: str | None = None
         self._active_task: asyncio.Task | None = None
+        self._worker_task: asyncio.Task | None = None
+        self._session_token: str | None = None
+        self._uploading_ids: set[str] = set()
+        self._queue: deque[tuple[JobRecord, Path]] = deque()
         self._shutting_down = False
         self._media_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media-job")
+
+    def _ensure_job_session(self) -> str:
+        if self._session_token is None:
+            self._session_token = self.translator.acquire_session("job")
+        return self._session_token
+
+    def _maybe_release_session(self) -> None:
+        if (
+            not self._uploading_ids
+            and self._active_job_id is None
+            and not self._queue
+            and self._session_token is not None
+        ):
+            token = self._session_token
+            self._session_token = None
+            self.translator.release_session(token)
 
     def _trim_history(self) -> None:
         if len(self._jobs) <= MAX_JOBS_MEMORY:
@@ -203,12 +226,30 @@ class JobManager:
             self._jobs.pop(jid, None)
 
     def get_active_summary(self) -> dict[str, Any] | None:
-        if self._active_job_id is None:
-            return None
-        rec = self._jobs.get(self._active_job_id)
-        if rec is None or rec.status in TERMINAL_STATUSES:
-            return None
-        return rec.to_summary()
+        if self._active_job_id is not None:
+            rec = self._jobs.get(self._active_job_id)
+            if rec is not None and rec.status not in TERMINAL_STATUSES:
+                return rec.to_summary()
+        for jid in self._uploading_ids:
+            rec = self._jobs.get(jid)
+            if rec is not None and rec.status not in TERMINAL_STATUSES:
+                return rec.to_summary()
+        for rec, _path in self._queue:
+            if rec.status not in TERMINAL_STATUSES:
+                return rec.to_summary()
+        return None
+
+    def get_queue_stats(self) -> dict[str, int]:
+        active_count = 0
+        if self._active_job_id is not None:
+            rec = self._jobs.get(self._active_job_id)
+            if rec is not None and rec.status not in TERMINAL_STATUSES:
+                active_count = 1
+        return {
+            "active_count": active_count,
+            "queued_count": len(self._queue),
+            "uploading_count": len(self._uploading_ids),
+        }
 
     def list_jobs(self) -> list[dict[str, Any]]:
         recs = sorted(self._jobs.values(), key=lambda r: r.created_at, reverse=True)[:MAX_JOBS_MEMORY]
@@ -217,6 +258,16 @@ class JobManager:
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         rec = self._jobs.get(job_id)
         return rec.to_dict() if rec is not None else None
+
+    def get_output_dir(self, job_id: str) -> Path | None:
+        rec = self._jobs.get(job_id)
+        if rec is None:
+            return None
+        resolved = Path(rec.output_dir).resolve()
+        expected_root = self.output_root.resolve()
+        if resolved.parent != expected_root or not resolved.is_dir():
+            return None
+        return resolved
 
     def get_job_items(self, job_id: str, offset: int = 0, limit: int = 200) -> dict[str, Any] | None:
         rec = self._jobs.get(job_id)
@@ -247,16 +298,64 @@ class JobManager:
             except RuntimeError:
                 pass
 
+    def _cleanup_queued_record(self, rec: JobRecord, input_path: Path) -> None:
+        self._safe_unlink(input_path)
+        self._safe_rmdir_if_empty(Path(rec.output_dir))
+        rec.status = "cancelled"
+        rec.error = None
+        rec.finished_at = time.monotonic()
+
     def cancel_job(self, job_id: str) -> dict[str, Any] | None:
         rec = self._jobs.get(job_id)
         if rec is None:
             return None
         if rec.status in TERMINAL_STATUSES:
             return rec.to_dict()
+        if rec.status == "queued":
+            remaining: deque[tuple[JobRecord, Path]] = deque()
+            removed_path: Path | None = None
+            while self._queue:
+                q_rec, q_path = self._queue.popleft()
+                if q_rec.id == job_id and removed_path is None:
+                    removed_path = q_path
+                else:
+                    remaining.append((q_rec, q_path))
+            self._queue = remaining
+            if removed_path is not None:
+                self._cleanup_queued_record(rec, removed_path)
+            else:
+                rec.status = "cancelled"
+                rec.error = None
+                rec.finished_at = time.monotonic()
+            self._maybe_release_session()
+            return rec.to_dict()
         self._signal_cancel(rec)
         rec.status = "cancelling"
-        # Do NOT release the translator session token here; _run_job finally releases after full cleanup.
+        # Do NOT release the translator session token here; _run_worker finally releases after full cleanup.
         return rec.to_dict()
+
+    def cancel_all_jobs(self) -> dict[str, Any]:
+        cancelled_ids: list[str] = []
+        while self._queue:
+            q_rec, q_path = self._queue.popleft()
+            if q_rec.status not in TERMINAL_STATUSES:
+                self._cleanup_queued_record(q_rec, q_path)
+                cancelled_ids.append(q_rec.id)
+        for jid in list(self._uploading_ids):
+            rec = self._jobs.get(jid)
+            if rec is not None and rec.status not in TERMINAL_STATUSES:
+                self._signal_cancel(rec)
+                rec.status = "cancelling"
+                cancelled_ids.append(jid)
+        if self._active_job_id is not None:
+            rec = self._jobs.get(self._active_job_id)
+            if rec is not None and rec.status not in TERMINAL_STATUSES:
+                self._signal_cancel(rec)
+                rec.status = "cancelling"
+                if rec.id not in cancelled_ids:
+                    cancelled_ids.append(rec.id)
+        self._maybe_release_session()
+        return {"cancelled_ids": cancelled_ids, "jobs": self.list_jobs(), **self.get_queue_stats()}
 
     def get_download_file(self, job_id: str, key: str) -> tuple[Path, str] | None:
         rec = self._jobs.get(job_id)
@@ -302,6 +401,7 @@ class JobManager:
         use_glossary: bool = True,
         encoding: str = "auto",
         client_request_id: str | None = None,
+        expected_endpoint_sig: str | None = None,
     ) -> dict[str, Any]:
         if self._shutting_down:
             raise ServiceShuttingDownError("服務正在關閉，暫停接收新任務")
@@ -330,16 +430,25 @@ class JobManager:
             limit_mb = max_bytes // (1024 * 1024)
             raise PayloadTooLargeError(f"檔案大小超過上限（{limit_mb} MiB）")
 
+        if len(self._queue) >= MAX_QUEUED_JOBS:
+            raise ValueError(f"排隊任務已達上限（最多 {MAX_QUEUED_JOBS} 筆），請等部分完成後再加入")
+
         self.output_root.mkdir(parents=True, exist_ok=True)
         required_free = max(MIN_FREE_DISK_BYTES, (content_length or 0) + 32 * 1024 * 1024)
         free_bytes = shutil.disk_usage(self.output_root).free
         if free_bytes < required_free:
             raise InsufficientStorageError("磁碟剩餘空間不足，無法儲存上傳檔案與輸出成品")
 
-        # Synchronously claim global session token BEFORE accepting upload bytes.
-        token = self.translator.acquire_session("job")
+        # Synchronously claim (or reuse active batch) global session token BEFORE accepting upload bytes.
+        self._ensure_job_session()
+        if expected_endpoint_sig is not None:
+            actual_sig = self.translator.get_profile_for_mode(mode).endpoint_signature()
+            if actual_sig != expected_endpoint_sig:
+                self._maybe_release_session()
+                raise EndpointMismatchError("檔案翻譯模型端點已在其他視窗變更，請重新整理後再上傳")
 
         job_id = uuid.uuid4().hex[:12]
+        self._uploading_ids.add(job_id)
         job_dir = self.output_root / job_id
         input_path = job_dir / f"_input{ext}"
         job: JobRecord | None = None
@@ -364,10 +473,10 @@ class JobManager:
                 started_at=now,
                 bytes_total=content_length,
                 client_request_id=req_id,
+                expected_endpoint_sig=expected_endpoint_sig,
                 unit_label=unit_label,
             )
             self._jobs[job_id] = job
-            self._active_job_id = job_id
             self._trim_history()
 
             loop = asyncio.get_running_loop()
@@ -423,11 +532,34 @@ class JobManager:
             if total == 0:
                 raise ValueError("上傳檔案不可為空")
 
-            job.status = "running"
-            job.stage = "transcribe" if is_media else "parse"
-            job.progress = None if is_media else 0.0
-            task = asyncio.create_task(self._run_job(job, input_path, token))
-            self._active_task = task
+            self._uploading_ids.discard(job_id)
+            if self._active_job_id is None and not self._queue and (self._worker_task is None or self._worker_task.done()):
+                job.status = "running"
+                job.started_at = time.monotonic()
+                job.stage = "transcribe" if is_media else "parse"
+                job.progress = None if is_media else 0.0
+                self._active_job_id = job_id
+                task = asyncio.create_task(self._run_worker(job, input_path))
+                self._worker_task = task
+                self._active_task = task
+            else:
+                if len(self._queue) >= MAX_QUEUED_JOBS:
+                    raise ValueError(f"排隊任務已達上限（最多 {MAX_QUEUED_JOBS} 筆），請等部分完成後再加入")
+                job.status = "queued"
+                job.stage = "queued"
+                job.progress = 0.0
+                job.started_at = None
+                self._queue.append((job, input_path))
+                if self._worker_task is None or self._worker_task.done():
+                    next_job, next_input = self._queue.popleft()
+                    next_job.status = "running"
+                    next_job.started_at = time.monotonic()
+                    next_job.stage = "transcribe" if next_job.kind == "media" else "parse"
+                    next_job.progress = None if next_job.kind == "media" else 0.0
+                    self._active_job_id = next_job.id
+                    task = asyncio.create_task(self._run_worker(next_job, next_input))
+                    self._worker_task = task
+                    self._active_task = task
             handed_off = True
             return job.to_dict()
         except asyncio.CancelledError:
@@ -441,6 +573,7 @@ class JobManager:
                 job.error = str(exc) or repr(exc)
             raise
         finally:
+            self._uploading_ids.discard(job_id)
             if fh is not None:
                 try:
                     fh.close()
@@ -453,7 +586,7 @@ class JobManager:
                 self._safe_rmdir_if_empty(job_dir)
                 if self._active_job_id == job_id:
                     self._active_job_id = None
-                self.translator.release_session(token)
+                self._maybe_release_session()
 
     def _build_export_specs(self, doc: SubtitleDocument, stem: str) -> list[tuple[str, str, str, str, str]]:
         # (key, label, download_filename, format, mode)
@@ -491,7 +624,35 @@ class JobManager:
                     pass
             raise
 
-    async def _run_job(self, job: JobRecord, input_path: Path, token: str) -> None:
+    async def _run_worker(self, first_job: JobRecord, first_input: Path) -> None:
+        current_pair: tuple[JobRecord, Path] | None = (first_job, first_input)
+        try:
+            while current_pair is not None:
+                job, input_path = current_pair
+                current_pair = None
+                if job._cancel_event.is_set() or job.status in TERMINAL_STATUSES:
+                    self._cleanup_queued_record(job, input_path)
+                else:
+                    self._active_job_id = job.id
+                    if job.status != "running":
+                        job.status = "running"
+                        job.started_at = time.monotonic()
+                        job.stage = "transcribe" if job.kind == "media" else "parse"
+                        job.progress = None if job.kind == "media" else 0.0
+                    await self._execute_single_job(job, input_path)
+                if self._shutting_down:
+                    break
+                if self._queue:
+                    current_pair = self._queue.popleft()
+        finally:
+            self._active_job_id = None
+            if self._worker_task is asyncio.current_task():
+                self._worker_task = None
+            if self._active_task is asyncio.current_task():
+                self._active_task = None
+            self._maybe_release_session()
+
+    async def _execute_single_job(self, job: JobRecord, input_path: Path) -> None:
         job_dir = Path(job.output_dir)
         tmp_paths: list[Path] = []
         committed = False
@@ -559,8 +720,10 @@ class JobManager:
             )
             history: deque[tuple[str, str]] = deque(maxlen=max(0, turns))
 
-            await self.translator.prepare_mode(job.mode)
             active_prof = self.translator.get_profile_for_mode(job.mode)
+            if job.expected_endpoint_sig is not None and active_prof.endpoint_signature() != job.expected_endpoint_sig:
+                raise EndpointMismatchError("模型端點已在排隊期間變更，已中止此任務以防資料送往非預期端點")
+            await self.translator.prepare_mode(job.mode)
             if job.kind == "media":
                 job_source_lang = str(self.cfg.get("asr", {}).get("language", "ja")).strip().lower() or "ja"
             else:
@@ -710,13 +873,19 @@ class JobManager:
             job.finished_at = time.monotonic()
             if self._active_job_id == job.id:
                 self._active_job_id = None
-            if self._active_task is asyncio.current_task():
-                self._active_task = None
-            self.translator.release_session(token)
 
     async def shutdown(self) -> None:
         self._shutting_down = True
-        task = self._active_task
+        while self._queue:
+            q_rec, q_path = self._queue.popleft()
+            self._cleanup_queued_record(q_rec, q_path)
+        for jid in list(self._uploading_ids):
+            rec = self._jobs.get(jid)
+            if rec is not None:
+                self._signal_cancel(rec)
+                if rec.status in ACTIVE_STATUSES:
+                    rec.status = "cancelling"
+        task = self._worker_task or self._active_task
         job_id = self._active_job_id
         if job_id is not None:
             rec = self._jobs.get(job_id)
@@ -735,6 +904,7 @@ class JobManager:
                     pass
             except (asyncio.CancelledError, Exception):
                 pass
+        self._maybe_release_session()
         try:
             await asyncio.wait_for(
                 asyncio.to_thread(self._media_executor.shutdown, wait=True, cancel_futures=True),
