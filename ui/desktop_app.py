@@ -210,6 +210,32 @@ def resolve_autostart_command() -> str:
     return f'"{py}" "{PROJECT_ROOT / "main.py"}" --no-overlay'
 
 
+def _parse_windows_cmdline(cmd: str) -> list[str]:
+    if sys.platform == "win32":
+        shell32 = ctypes.windll.shell32
+        kernel32 = ctypes.windll.kernel32
+        shell32.CommandLineToArgvW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+        shell32.CommandLineToArgvW.restype = ctypes.POINTER(ctypes.c_wchar_p)
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        argc = ctypes.c_int(0)
+        argv = shell32.CommandLineToArgvW(cmd, ctypes.byref(argc))
+        if argv:
+            try:
+                return [argv[i] for i in range(argc.value)]
+            finally:
+                kernel32.LocalFree(argv)
+    import shlex
+    return shlex.split(cmd, posix=False)
+
+
+def _norm_win_path(raw: str) -> str:
+    cleaned = raw.strip().strip('"').strip("'")
+    if not cleaned:
+        return ""
+    return os.path.normcase(os.path.abspath(cleaned))
+
+
 def get_autostart_enabled() -> bool:
     if sys.platform != "win32":
         return False
@@ -220,10 +246,18 @@ def get_autostart_enabled() -> bool:
             value, _ = winreg.QueryValueEx(key, RUN_REG_VALUE)
             if not isinstance(value, str) or not value.strip():
                 return False
-            norm_val = value.lower().replace("/", "\\")
-            exe_str = str(get_launcher_exe_path()).lower().replace("/", "\\")
-            main_str = str(PROJECT_ROOT / "main.py").lower().replace("/", "\\")
-            return (exe_str in norm_val) or (main_str in norm_val)
+            args = _parse_windows_cmdline(value)
+            if not args:
+                return False
+            exe_target = _norm_win_path(str(get_launcher_exe_path()))
+            main_target = _norm_win_path(str(PROJECT_ROOT / "main.py"))
+            arg0 = _norm_win_path(args[0])
+            if arg0 == exe_target:
+                return True
+            arg0_name = os.path.basename(arg0).lower()
+            if arg0_name in ("python.exe", "pythonw.exe", "python", "pythonw") and len(args) >= 2:
+                return _norm_win_path(args[1]) == main_target
+            return False
     except FileNotFoundError:
         return False
     except OSError as exc:

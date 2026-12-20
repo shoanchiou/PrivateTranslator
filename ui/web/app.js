@@ -45,22 +45,57 @@
     const descMap = { ".srt": "SRT 字幕檔", ".vtt": "VTT 字幕檔", ".lrc": "LRC 歌詞檔", ".txt": "文字檔" };
     return [{ description: descMap[ext] || "文字檔案", accept: { "text/plain": [ext] } }];
   }
+  function _normFilenameKey(name) {
+    return String(name || "").normalize("NFC").toLowerCase();
+  }
+  function _pickUniqueFilename(rawName, usedLower) {
+    const base = String(rawName || "output.txt").trim() || "output.txt";
+    const dot = base.lastIndexOf(".");
+    const stem = dot > 0 ? base.slice(0, dot) : base;
+    const ext = dot > 0 ? base.slice(dot) : "";
+    let idx = 0;
+    while (true) {
+      const candidate = idx === 0 ? base : `${stem} (${idx})${ext}`;
+      const key = _normFilenameKey(candidate);
+      if (!usedLower.has(key)) {
+        usedLower.add(key);
+        return candidate;
+      }
+      idx++;
+    }
+  }
   async function saveBlobWithPicker(blob, suggestedName) {
+    let handle = null;
     if (typeof window.showSaveFilePicker === "function") {
       try {
-        const handle = await window.showSaveFilePicker({
+        handle = await window.showSaveFilePicker({
           suggestedName,
           id: "pt-downloads",
           types: _pickerTypesFor(suggestedName)
         });
-        const writable = await handle.createWritable();
+      } catch (err) {
+        if (err && err.name === "AbortError") return false;
+        if (!(err && (err.name === "SecurityError" || err.name === "TypeError" || err.name === "NotSupportedError"))) {
+          toast("無法開啟另存視窗：" + (err?.message || err));
+          return false;
+        }
+        handle = null;
+      }
+    }
+    if (handle) {
+      let writable = null;
+      try {
+        writable = await handle.createWritable();
         await writable.write(blob);
         await writable.close();
         toast("已儲存：" + (handle.name || suggestedName));
         return true;
       } catch (err) {
-        if (err && err.name === "AbortError") return false;
-        // Fallback cleanly if File System Access API is blocked in this context.
+        if (writable && typeof writable.abort === "function") {
+          try { await writable.abort(); } catch { /* ignore */ }
+        }
+        toast("儲存失敗：" + (err?.message || err));
+        return false;
       }
     }
     _fallbackBlobDownload(blob, suggestedName);
@@ -68,24 +103,40 @@
     return true;
   }
   async function saveUrlWithPicker(url, suggestedName) {
+    let handle = null;
     if (typeof window.showSaveFilePicker === "function") {
       try {
-        const handle = await window.showSaveFilePicker({
+        handle = await window.showSaveFilePicker({
           suggestedName,
           id: "pt-downloads",
           types: _pickerTypesFor(suggestedName)
         });
+      } catch (err) {
+        if (err && err.name === "AbortError") return false;
+        if (!(err && (err.name === "SecurityError" || err.name === "TypeError" || err.name === "NotSupportedError"))) {
+          toast("無法開啟另存視窗：" + (err?.message || err));
+          return false;
+        }
+        handle = null;
+      }
+    }
+    if (handle) {
+      let writable = null;
+      try {
         const resp = await fetch(url, { cache: "no-store", mode: "same-origin" });
         if (!resp.ok) throw new Error("HTTP " + resp.status);
         const blob = await resp.blob();
-        const writable = await handle.createWritable();
+        writable = await handle.createWritable();
         await writable.write(blob);
         await writable.close();
         toast("已儲存：" + (handle.name || suggestedName));
         return true;
       } catch (err) {
-        if (err && err.name === "AbortError") return false;
-        toast("另存失敗，改用瀏覽器下載：" + (err.message || err));
+        if (writable && typeof writable.abort === "function") {
+          try { await writable.abort(); } catch { /* ignore */ }
+        }
+        toast("儲存失敗：" + (err?.message || err));
+        return false;
       }
     }
     const link = document.createElement("a");
@@ -142,7 +193,7 @@
     if (file || api !== "online" || typeof kernel?.saveOverlayPrefs !== "function") return;
     kernel.saveOverlayPrefs(patch).catch(() => { /* Non-fatal sync */ });
   }
-  function display(delta, save = true, syncRemote = false) {
+  function display(delta, save = true, remotePatch = null) {
     size = Math.max(20, Math.min(48, size + delta));
     write("size", size);
     $("smaller").disabled = size <= 20;
@@ -158,33 +209,28 @@
         }));
       } catch { /* Settings still apply to this page. */ }
     }
-    if (syncRemote) {
-      pushOverlayPrefsSilently({
-        show_original: ja,
-        style: subStyle,
-        theme: subTheme,
-        original_first: subOrder === "ja_first"
-      });
+    if (remotePatch && typeof remotePatch === "object" && Object.keys(remotePatch).length > 0) {
+      pushOverlayPrefsSilently(remotePatch);
     }
   }
-  display(0, false, false);
-  $("showOriginal").onchange = () => display(0, true, true);
+  display(0, false, null);
+  $("showOriginal").onchange = () => display(0, true, { show_original: $("showOriginal").checked });
   if ($("subStyle")) {
     $("subStyle").onchange = () => {
       subStyle = $("subStyle").value === "cinema" ? "cinema" : "card";
-      display(0, true, true);
+      display(0, true, { style: subStyle });
     };
   }
   if ($("subTheme")) {
     $("subTheme").onchange = () => {
       subTheme = $("subTheme").value === "cyan_yellow" ? "cyan_yellow" : "yellow_white";
-      display(0, true, true);
+      display(0, true, { theme: subTheme });
     };
   }
   if ($("subOrder")) {
     $("subOrder").onchange = () => {
       subOrder = $("subOrder").value === "zh_first" ? "zh_first" : "ja_first";
-      display(0, true, true);
+      display(0, true, { original_first: subOrder === "ja_first" });
     };
   }
   $("smaller").onclick = () => display(-2);
@@ -749,9 +795,14 @@
     if (savedCols === "1" || savedCols === "2") fileCols = Number(savedCols);
   } catch { /* ignore */ }
   const expandedJobs = new Map(); // jobId -> { open, items, total, loading, unit, kind }
+  const jobCardCache = new Map(); // jobId -> persistent DOM record
   let jobPollTimer = null;
   let recoveredJobs = false;
   let syncedOverlayPrefs = false;
+  let lastInstanceId = "";
+  let jobsFetchSeq = 0;
+  let jobsFetchInFlight = false;
+  let fileUploadProgressText = "";
 
   function globalBusyMode() {
     if (activeJob?.status === "cancelling") return "cancelling";
@@ -801,7 +852,16 @@
     $("trModelHint").textContent = "目前模型：" + info.name;
     $("trCtxInfo").textContent = "上文紀錄：" + activeCtx.length + " 句" + (info.kind === "openai_compat" ? "（遠端隔離）" : "");
   }
-  $("trMode").onchange = syncTranslateAvailability;
+  $("trMode").onchange = () => {
+    syncModelLabels();
+    syncTranslateAvailability();
+  };
+  if ($("fileMode")) {
+    $("fileMode").onchange = () => {
+      syncModelLabels();
+      syncFileAvailability();
+    };
+  }
   $("trClearCtx").onclick = () => {
     const info = currentTrProviderInfo();
     _setActiveTrContext(info.sig, []);
@@ -1152,6 +1212,8 @@
       if (!pickedFiles.some(x => x.name === f.name && x.size === f.size && x.lastModified === f.lastModified)) {
         pickedFiles.push(f);
         added++;
+      } else {
+        errs.push(`已略過重複檔案（若內容不同請先改名）：${f.name}`);
       }
     }
     if (pickedFiles.length > 20) {
@@ -1202,7 +1264,9 @@
     $("fileBusyHint").hidden = !blockedByOther;
     const canQueueMore = !fileUploading && !blockedByOther && pickedFiles.length > 0;
     $("fileStart").disabled = file || !available() || !canQueueMore;
-    $("fileStart").textContent = _hasActiveServerJobs() ? "加入排隊" : (pickedFiles.length > 1 ? `開始批次（${pickedFiles.length}）` : "開始處理");
+    $("fileStart").textContent = fileUploading && fileUploadProgressText
+      ? fileUploadProgressText
+      : _hasActiveServerJobs() ? "加入排隊" : (pickedFiles.length > 1 ? `開始批次（${pickedFiles.length}）` : "開始處理");
     $("fileCancel").hidden = !fileUploading;
     $("fileCancel").disabled = !fileUploading;
     if ($("fileCancelAll")) {
@@ -1211,9 +1275,11 @@
       $("fileCancelAll").disabled = !showCancelAll;
     }
     if ($("fileSaveAllDir")) {
-      const showSaveAll = _hasCompletedOutputs();
+      const totalOutputs = jobsList.reduce((acc, j) => acc + ((j.outputs || []).length), 0);
+      const showSaveAll = totalOutputs > 0;
       $("fileSaveAllDir").hidden = !showSaveAll;
       $("fileSaveAllDir").disabled = !showSaveAll;
+      if (showSaveAll) $("fileSaveAllDir").textContent = `儲存全部成品（${totalOutputs}）`;
     }
   }
 
@@ -1303,15 +1369,207 @@
     }
   }
 
+  function _createJobCardRecord(jobId) {
+    const card = document.createElement("article");
+    card.className = "job-card";
+    card.dataset.jobId = jobId;
+
+    const head = document.createElement("div");
+    head.className = "job-card-head";
+    const title = element("span", "未命名檔案");
+    title.className = "job-card-title";
+    const badge = element("span", "");
+    badge.className = "job-badge";
+    head.append(title, badge);
+
+    const track = document.createElement("div");
+    track.className = "progress-track";
+    const fill = document.createElement("div");
+    fill.className = "progress-fill";
+    track.append(fill);
+
+    const metaEl = document.createElement("div");
+    metaEl.className = "tr-meta";
+
+    const dlRow = document.createElement("div");
+    dlRow.className = "job-dl-row";
+
+    const actions = document.createElement("div");
+    actions.className = "job-card-actions";
+    const leftBtns = document.createElement("div");
+    leftBtns.className = "row";
+    leftBtns.style.gap = "6px";
+
+    const chevBtn = document.createElement("button");
+    chevBtn.type = "button";
+    chevBtn.className = "outline job-chev";
+    const chevLabel = element("span", "展開預覽");
+    const svgWrap = document.createElement("span");
+    svgWrap.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+    chevBtn.append(chevLabel, svgWrap.firstChild);
+
+    const openDirBtn = document.createElement("button");
+    openDirBtn.textContent = "開啟資料夾";
+    openDirBtn.type = "button";
+    openDirBtn.className = "outline";
+    openDirBtn.style.minHeight = "28px";
+    openDirBtn.style.height = "28px";
+    openDirBtn.style.fontSize = "12px";
+    leftBtns.append(chevBtn, openDirBtn);
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "outline";
+    cancelBtn.style.minHeight = "28px";
+    cancelBtn.style.height = "28px";
+    cancelBtn.style.fontSize = "12px";
+    actions.append(leftBtns, cancelBtn);
+
+    const pBox = document.createElement("div");
+    pBox.className = "job-preview-box";
+    const pMeta = element("span", "");
+    pMeta.className = "tr-meta";
+    const pTableSlot = document.createElement("div");
+    const pMoreBtn = element("button", "");
+    pMoreBtn.type = "button";
+    pMoreBtn.className = "outline file-preview-more";
+    pBox.append(pMeta, pTableSlot, pMoreBtn);
+
+    card.append(head, track, metaEl, dlRow, actions, pBox);
+    return {
+      card, title, badge, track, fill, metaEl, dlRow,
+      chevBtn, chevLabel, openDirBtn, cancelBtn,
+      pBox, pMeta, pTableSlot, pMoreBtn,
+      outputsSig: "", itemsSig: "", job: null
+    };
+  }
+
+  function _updateJobCardRecord(rec, job) {
+    rec.job = job;
+    const exp = expandedJobs.get(job.id);
+    const isOpen = !!exp?.open;
+    rec.card.className = isOpen ? "job-card expanded" : "job-card";
+
+    const nextTitle = job.filename || "未命名檔案";
+    if (rec.title.textContent !== nextTitle) rec.title.textContent = nextTitle;
+    const nextBadge = STATUS_LABEL[job.status] || job.status;
+    if (rec.badge.textContent !== nextBadge) rec.badge.textContent = nextBadge;
+    if (rec.badge.dataset.status !== job.status) rec.badge.dataset.status = job.status;
+
+    const isActive = ACTIVE_JOB_STATUSES.has(job.status);
+    const showProgress = isActive || job.status === "completed" || job.status === "completed_with_errors";
+    rec.track.hidden = !showProgress;
+    if (showProgress) {
+      if (job.progress == null && isActive) {
+        rec.fill.classList.add("indeterminate");
+        rec.fill.style.width = "";
+      } else {
+        rec.fill.classList.remove("indeterminate");
+        const pct = Math.max(0, Math.min(100, Math.round((job.progress ?? (job.status === "queued" ? 0 : 1)) * 100)));
+        rec.fill.style.width = pct + "%";
+      }
+    }
+
+    const unit = job.unit_label || (job.kind === "text" ? "非空行" : "句");
+    const metaParts = [];
+    if (isActive) metaParts.push(STAGE_LABEL[job.stage] || job.stage);
+    if (job.total_items > 0) metaParts.push(`${job.current_item} / ${job.total_items} ${unit}`);
+    if (job.stage === "transcribe" && job.processed_ms != null) {
+      metaParts.push(timestamp(job.processed_ms) + (job.duration_ms ? " / " + timestamp(job.duration_ms) : ""));
+    }
+    if (job.failed_cues > 0) metaParts.push(`失敗 ${job.failed_cues} ${unit}`);
+    if (job.truncated_cues > 0) metaParts.push(`截斷 ${job.truncated_cues} ${unit}`);
+    if (job.elapsed_ms > 0) metaParts.push(`${(job.elapsed_ms / 1000).toFixed(1)}s`);
+    if (job.error) metaParts.push(job.error);
+    const nextMeta = metaParts.join(" · ");
+    rec.metaEl.hidden = !nextMeta;
+    if (rec.metaEl.textContent !== nextMeta) rec.metaEl.textContent = nextMeta;
+
+    const outputs = job.outputs || [];
+    const nextOutputsSig = outputs.map(o => `${o.filename}|${o.url}|${o.label}`).join(";");
+    rec.dlRow.hidden = !outputs.length;
+    if (rec.outputsSig !== nextOutputsSig) {
+      rec.outputsSig = nextOutputsSig;
+      rec.dlRow.replaceChildren(...outputs.map(out => {
+        const dlBtn = element("button", out.label);
+        dlBtn.type = "button";
+        dlBtn.className = "job-dl-btn";
+        dlBtn.title = "選擇資料夾儲存 " + out.filename;
+        dlBtn.onclick = () => saveUrlWithPicker(out.url, out.filename);
+        return dlBtn;
+      }));
+    }
+
+    const canPreview = job.status === "completed" || job.status === "completed_with_errors";
+    rec.chevBtn.hidden = !canPreview;
+    rec.openDirBtn.hidden = !canPreview;
+    if (canPreview) {
+      rec.chevBtn.setAttribute("aria-expanded", String(isOpen));
+      rec.chevLabel.textContent = isOpen ? "收合預覽" : "展開預覽";
+      rec.chevBtn.onclick = () => _toggleCardExpand(rec.job);
+      rec.openDirBtn.onclick = async () => {
+        try { await kernel.openJobFolder(rec.job.id); }
+        catch (err) { toast("開啟資料夾失敗：" + err.message); }
+      };
+    }
+
+    const showCancel = isActive && !!job.id;
+    rec.cancelBtn.hidden = !showCancel;
+    if (showCancel) {
+      rec.cancelBtn.textContent = job.status === "cancelling" ? "清理中…" : "取消";
+      rec.cancelBtn.disabled = job.status === "cancelling";
+      rec.cancelBtn.onclick = async () => {
+        try {
+          await kernel.cancelJob(rec.job.id);
+          await refreshJobsNow();
+        } catch (err) { showFileError("取消失敗：" + err.message); }
+      };
+    }
+
+    rec.pBox.hidden = !(isOpen && exp);
+    if (isOpen && exp) {
+      if (exp.items.length) {
+        const nextPMeta = `預覽譯文（已載入 ${exp.items.length} / ${exp.total || exp.items.length} ${exp.unit}）`;
+        if (rec.pMeta.textContent !== nextPMeta) rec.pMeta.textContent = nextPMeta;
+        const nextItemsSig = `${exp.kind}:${exp.items.length}:${exp.items[exp.items.length - 1]?.id ?? ""}`;
+        if (rec.itemsSig !== nextItemsSig) {
+          rec.itemsSig = nextItemsSig;
+          rec.pTableSlot.replaceChildren(_buildPreviewTableEl(exp.items, exp.kind));
+        }
+        const rem = exp.total - exp.items.length;
+        rec.pMoreBtn.hidden = !(rem > 0);
+        if (rem > 0) {
+          rec.pMoreBtn.textContent = exp.loading ? "載入中…" : `▾ 載入更多（剩餘 ${rem} ${exp.unit}）`;
+          rec.pMoreBtn.disabled = exp.loading;
+          rec.pMoreBtn.onclick = () => _loadCardItems(rec.job, 200);
+        }
+      } else {
+        rec.pMeta.textContent = exp.loading ? "正在載入譯文預覽…" : "目前無可預覽內容。";
+        if (rec.itemsSig !== "") {
+          rec.itemsSig = "";
+          rec.pTableSlot.replaceChildren();
+        }
+        rec.pMoreBtn.hidden = true;
+      }
+    }
+  }
+
   function renderJobGrid() {
     const grid = $("fileJobGrid");
     if (!grid) return;
-    // Keep legacy single-job preview box hidden when using the card grid.
     if ($("fileProgressBox")) $("fileProgressBox").hidden = true;
     if ($("fileOutputsBox")) $("fileOutputsBox").hidden = true;
     if ($("filePreviewBar")) $("filePreviewBar").hidden = true;
     if ($("filePreviewWrap")) $("filePreviewWrap").hidden = true;
     if ($("filePreviewMore")) $("filePreviewMore").hidden = true;
+
+    const aliveIds = new Set(jobsList.map(j => j.id));
+    for (const id of Array.from(jobCardCache.keys())) {
+      if (!aliveIds.has(id)) jobCardCache.delete(id);
+    }
+    for (const id of Array.from(expandedJobs.keys())) {
+      if (!aliveIds.has(id)) expandedJobs.delete(id);
+    }
 
     if (!jobsList.length) {
       grid.hidden = true;
@@ -1334,155 +1592,43 @@
     if (doneCount) badgeParts.push(`完成 ${doneCount}`);
     write("fileJobBadge", badgeParts.join(" · ") || `${jobsList.length} 筆`);
 
-    const cards = jobsList.map(job => {
-      const exp = expandedJobs.get(job.id);
-      const isOpen = !!exp?.open;
-      const card = document.createElement("article");
-      card.className = isOpen ? "job-card expanded" : "job-card";
-
-      const head = document.createElement("div");
-      head.className = "job-card-head";
-      const title = element("span", job.filename || "未命名檔案");
-      title.className = "job-card-title";
-      const badge = element("span", STATUS_LABEL[job.status] || job.status);
-      badge.className = "job-badge";
-      badge.dataset.status = job.status;
-      head.append(title, badge);
-      card.append(head);
-
-      const isActive = ACTIVE_JOB_STATUSES.has(job.status);
-      if (isActive || job.status === "completed" || job.status === "completed_with_errors") {
-        const track = document.createElement("div");
-        track.className = "progress-track";
-        const fill = document.createElement("div");
-        fill.className = "progress-fill";
-        if (job.progress == null && isActive) {
-          fill.classList.add("indeterminate");
-        } else {
-          const pct = Math.max(0, Math.min(100, Math.round((job.progress ?? (job.status === "queued" ? 0 : 1)) * 100)));
-          fill.style.width = pct + "%";
-        }
-        track.append(fill);
-        card.append(track);
+    const orderedCards = [];
+    for (const job of jobsList) {
+      let rec = jobCardCache.get(job.id);
+      if (!rec) {
+        rec = _createJobCardRecord(job.id);
+        jobCardCache.set(job.id, rec);
       }
+      _updateJobCardRecord(rec, job);
+      orderedCards.push(rec.card);
+    }
 
-      const unit = job.unit_label || (job.kind === "text" ? "非空行" : "句");
-      const metaParts = [];
-      if (isActive) metaParts.push(STAGE_LABEL[job.stage] || job.stage);
-      if (job.total_items > 0) metaParts.push(`${job.current_item} / ${job.total_items} ${unit}`);
-      if (job.stage === "transcribe" && job.processed_ms != null) {
-        metaParts.push(timestamp(job.processed_ms) + (job.duration_ms ? " / " + timestamp(job.duration_ms) : ""));
+    // Reconcile children in place without replacing persistent preview nodes.
+    const desiredSet = new Set(orderedCards);
+    for (const child of Array.from(grid.children || [])) {
+      if (!desiredSet.has(child)) child.remove();
+    }
+    for (let i = 0; i < orderedCards.length; i++) {
+      const node = orderedCards[i];
+      if (grid.children[i] !== node) {
+        grid.insertBefore(node, grid.children[i] || null);
       }
-      if (job.failed_cues > 0) metaParts.push(`失敗 ${job.failed_cues} ${unit}`);
-      if (job.truncated_cues > 0) metaParts.push(`截斷 ${job.truncated_cues} ${unit}`);
-      if (job.elapsed_ms > 0) metaParts.push(`${(job.elapsed_ms / 1000).toFixed(1)}s`);
-      if (job.error) metaParts.push(job.error);
-      if (metaParts.length) {
-        const metaEl = element("div", metaParts.join(" · "));
-        metaEl.className = "tr-meta";
-        card.append(metaEl);
-      }
-
-      const outputs = job.outputs || [];
-      if (outputs.length) {
-        const dlRow = document.createElement("div");
-        dlRow.className = "job-dl-row";
-        for (const out of outputs) {
-          const dlBtn = element("button", out.label);
-          dlBtn.type = "button";
-          dlBtn.className = "job-dl-btn";
-          dlBtn.title = "選擇資料夾儲存 " + out.filename;
-          dlBtn.onclick = () => saveUrlWithPicker(out.url, out.filename);
-          dlRow.append(dlBtn);
-        }
-        card.append(dlRow);
-      }
-
-      const actions = document.createElement("div");
-      actions.className = "job-card-actions";
-      const leftBtns = document.createElement("div");
-      leftBtns.className = "row";
-      leftBtns.style.gap = "6px";
-
-      const canPreview = job.status === "completed" || job.status === "completed_with_errors";
-      if (canPreview) {
-        const chevBtn = document.createElement("button");
-        chevBtn.type = "button";
-        chevBtn.className = "outline job-chev";
-        chevBtn.setAttribute("aria-expanded", String(isOpen));
-        chevBtn.append(element("span", isOpen ? "收合預覽" : "展開預覽"));
-        const svg = document.createElement("span");
-        svg.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
-        chevBtn.append(svg.firstChild);
-        chevBtn.onclick = () => _toggleCardExpand(job);
-        leftBtns.append(chevBtn);
-
-        const openDirBtn = element("button", "開啟資料夾");
-        openDirBtn.type = "button";
-        openDirBtn.className = "outline";
-        openDirBtn.style.minHeight = "28px";
-        openDirBtn.style.height = "28px";
-        openDirBtn.style.fontSize = "12px";
-        openDirBtn.onclick = async () => {
-          try { await kernel.openJobFolder(job.id); }
-          catch (err) { toast("開啟資料夾失敗：" + err.message); }
-        };
-        leftBtns.append(openDirBtn);
-      }
-
-      actions.append(leftBtns);
-      if (isActive && job.id) {
-        const cBtn = element("button", job.status === "cancelling" ? "清理中…" : "取消");
-        cBtn.type = "button";
-        cBtn.className = "outline";
-        cBtn.style.minHeight = "28px";
-        cBtn.style.height = "28px";
-        cBtn.style.fontSize = "12px";
-        cBtn.disabled = job.status === "cancelling";
-        cBtn.onclick = async () => {
-          try {
-            await kernel.cancelJob(job.id);
-            await refreshJobsNow();
-          } catch (err) { showFileError("取消失敗：" + err.message); }
-        };
-        actions.append(cBtn);
-      }
-      card.append(actions);
-
-      if (isOpen && exp) {
-        const pBox = document.createElement("div");
-        pBox.className = "job-preview-box";
-        if (exp.items.length) {
-          pBox.append(element("span", `預覽譯文（已載入 ${exp.items.length} / ${exp.total || exp.items.length} ${exp.unit}）`));
-          pBox.lastChild.className = "tr-meta";
-          pBox.append(_buildPreviewTableEl(exp.items, exp.kind));
-          if (exp.total > exp.items.length) {
-            const rem = exp.total - exp.items.length;
-            const moreBtn = element("button", exp.loading ? "載入中…" : `▾ 載入更多（剩餘 ${rem} ${exp.unit}）`);
-            moreBtn.type = "button";
-            moreBtn.className = "outline file-preview-more";
-            moreBtn.disabled = exp.loading;
-            moreBtn.onclick = () => _loadCardItems(job, 200);
-            pBox.append(moreBtn);
-          }
-        } else {
-          const loadingEl = element("div", exp.loading ? "正在載入譯文預覽…" : "目前無可預覽內容。");
-          loadingEl.className = "tr-meta";
-          pBox.append(loadingEl);
-        }
-        card.append(pBox);
-      }
-
-      return card;
-    });
-    grid.replaceChildren(...cards);
+    }
     syncFileAvailability();
   }
 
   async function refreshJobsNow() {
-    if (file || !available()) return;
+    if (file || !available()) {
+      clearTimeout(jobPollTimer);
+      jobPollTimer = null;
+      return;
+    }
+    const seq = ++jobsFetchSeq;
+    jobsFetchInFlight = true;
     try {
       const data = await kernel.listJobs();
+      if (seq !== jobsFetchSeq || !available()) return;
+      recoveredJobs = true;
       jobsList = Array.isArray(data.jobs) ? data.jobs : [];
       activeJob = jobsList.find(j => ACTIVE_JOB_STATUSES.has(j.status)) || null;
       renderJobGrid();
@@ -1494,15 +1640,22 @@
         controls();
       }
     } catch (err) {
-      if (_hasActiveServerJobs()) {
+      if (seq === jobsFetchSeq && available() && _hasActiveServerJobs()) {
+        clearTimeout(jobPollTimer);
         jobPollTimer = setTimeout(() => refreshJobsNow(), 2000);
       }
+    } finally {
+      if (seq === jobsFetchSeq) jobsFetchInFlight = false;
     }
   }
 
   function scheduleJobsPoll() {
     clearTimeout(jobPollTimer);
     jobPollTimer = setTimeout(async () => {
+      if (file || !available()) {
+        jobPollTimer = null;
+        return;
+      }
       const prevActive = new Set(jobsList.filter(j => ACTIVE_JOB_STATUSES.has(j.status)).map(j => j.id));
       await refreshJobsNow();
       const finished = jobsList.filter(j => prevActive.has(j.id) && (j.status === "completed" || j.status === "completed_with_errors"));
@@ -1516,21 +1669,24 @@
 
   async function maybeSyncOverlayPrefs() {
     if (syncedOverlayPrefs || file || !available() || typeof kernel.getOverlayPrefs !== "function") return;
-    syncedOverlayPrefs = true;
     try {
       const prefs = await kernel.getOverlayPrefs();
       if (prefs && typeof prefs === "object") {
+        syncedOverlayPrefs = true;
         if (prefs.style === "cinema" || prefs.style === "card") subStyle = prefs.style;
         if (prefs.theme === "cyan_yellow" || prefs.theme === "yellow_white") subTheme = prefs.theme;
         if (typeof prefs.original_first === "boolean") subOrder = prefs.original_first ? "ja_first" : "zh_first";
+        if (typeof prefs.show_original === "boolean" && $("showOriginal")) {
+          $("showOriginal").checked = prefs.show_original;
+          if ($("original")) $("original").hidden = !prefs.show_original;
+        }
         applySubAppearanceToPreview();
       }
-    } catch { /* Non-fatal */ }
+    } catch { /* Non-fatal; retry on next health/reconnect */ }
   }
 
-  async function maybeRecoverActiveJob() {
-    if (recoveredJobs || file || !available()) return;
-    recoveredJobs = true;
+  async function maybeRecoverActiveJob(force = false) {
+    if ((!force && recoveredJobs) || file || !available()) return;
     maybeSyncOverlayPrefs();
     await refreshJobsNow();
   }
@@ -1562,8 +1718,13 @@
       return;
     }
     showFileError("");
-    const fileModeVal = $("fileMode").value;
-    const expectedSig = fileModeVal === "live"
+    const batchSettings = {
+      mode: $("fileMode").value,
+      asr_mode: $("fileAsrMode").value,
+      use_glossary: String($("fileUseGlossary").checked),
+      encoding: $("fileEncoding").value
+    };
+    const expectedSig = batchSettings.mode === "live"
       ? (health?.translator?.live_endpoint_sig || "")
       : (health?.translator?.quality_endpoint_sig || "");
     if (!expectedSig) {
@@ -1572,33 +1733,55 @@
       return;
     }
     const batch = pickedFiles.slice();
+    const remaining = batch.slice();
     pickedFiles = [];
     pickedFile = null;
     fileUploading = true;
+    fileUploadProgressText = `上傳中 0 / ${batch.length}…`;
     fileUploadAbort = new AbortController();
     renderPickedFiles();
+    write("fileStatusHint", `正在上傳批次（已提交 0 / ${batch.length}，請勿關閉主視窗）`);
     controls();
     const errs = [];
     let queuedOk = 0;
     try {
-      for (const f of batch) {
+      for (let idx = 0; idx < batch.length; idx++) {
+        const f = batch[idx];
         if (fileUploadAbort.signal.aborted) break;
         const reqId = (crypto?.randomUUID ? crypto.randomUUID().replace(/-/g, "").slice(0, 16) : String(Date.now()) + Math.random().toString(16).slice(2, 8));
+        fileUploadProgressText = `上傳中 ${queuedOk} / ${batch.length}…`;
+        write("fileStatusHint", `正在上傳第 ${idx + 1} / ${batch.length} 個檔案：${f.name}（已提交 ${queuedOk} / ${batch.length}，請勿關閉主視窗）`);
+        syncFileAvailability();
         try {
           const params = {
             filename: f.name,
-            mode: fileModeVal,
-            asr_mode: $("fileAsrMode").value,
-            use_glossary: String($("fileUseGlossary").checked),
-            encoding: $("fileEncoding").value,
+            mode: batchSettings.mode,
+            asr_mode: batchSettings.asr_mode,
+            use_glossary: batchSettings.use_glossary,
+            encoding: batchSettings.encoding,
             client_request_id: reqId,
             expected_endpoint_sig: expectedSig
           };
           await kernel.uploadJob(f, params, { signal: fileUploadAbort.signal });
+          const rIdx = remaining.indexOf(f);
+          if (rIdx >= 0) remaining.splice(rIdx, 1);
           queuedOk++;
           await refreshJobsNow();
         } catch (err) {
           if (err.aborted) break;
+          if (err.timedOut && typeof kernel.listJobs === "function") {
+            try {
+              const check = await kernel.listJobs();
+              const matched = (check.jobs || []).find(j => j.client_request_id === reqId);
+              if (matched) {
+                const rIdx = remaining.indexOf(f);
+                if (rIdx >= 0) remaining.splice(rIdx, 1);
+                queuedOk++;
+                await refreshJobsNow();
+                continue;
+              }
+            } catch { /* ignore reconcile failure */ }
+          }
           if (err.status === 409 && /其他視窗變更/.test(err.message || "")) {
             kernel.retry();
             errs.push(`${f.name}：${err.message}`);
@@ -1608,10 +1791,19 @@
         }
       }
       if (queuedOk > 0) toast(queuedOk === 1 ? "已加入翻譯任務" : `已將 ${queuedOk} 個檔案加入背景排隊`);
+      if (remaining.length > 0 && queuedOk < batch.length) {
+        errs.push(`尚有 ${remaining.length} 個檔案未提交，已保留在清單供重試`);
+      }
       if (errs.length) showFileError(errs.join("　"));
     } finally {
       fileUploading = false;
+      fileUploadProgressText = "";
       fileUploadAbort = null;
+      if (remaining.length > 0) {
+        pickedFiles = remaining.concat(pickedFiles);
+        pickedFile = pickedFiles[0] || null;
+      }
+      renderPickedFiles();
       await refreshJobsNow();
       controls();
     }
@@ -1656,27 +1848,39 @@
         toast("無法開啟資料夾選擇器：" + (err.message || err));
         return;
       }
-      const usedNames = new Map();
+      const usedLower = new Set();
+      try {
+        if (typeof dirHandle.entries === "function") {
+          for await (const [entryName] of dirHandle.entries()) {
+            usedLower.add(_normFilenameKey(entryName));
+          }
+        } else if (typeof dirHandle.values === "function") {
+          for await (const entry of dirHandle.values()) {
+            if (entry?.name) usedLower.add(_normFilenameKey(entry.name));
+          }
+        }
+      } catch (err) {
+        showFileError("無法讀取目的資料夾既有檔案清單，已取消批次寫入以保護原檔：" + (err?.message || err));
+        return;
+      }
       let savedCount = 0;
       const errors = [];
       for (const out of allOuts) {
-        let name = out.filename || "output.txt";
-        const count = usedNames.get(name) || 0;
-        usedNames.set(name, count + 1);
-        if (count > 0) {
-          const dot = name.lastIndexOf(".");
-          name = dot >= 0 ? `${name.slice(0, dot)} (${count})${name.slice(dot)}` : `${name} (${count})`;
-        }
+        const name = _pickUniqueFilename(out.filename || "output.txt", usedLower);
+        let w = null;
         try {
           const resp = await fetch(out.url, { cache: "no-store", mode: "same-origin" });
           if (!resp.ok) throw new Error("HTTP " + resp.status);
           const blob = await resp.blob();
           const fh = await dirHandle.getFileHandle(name, { create: true });
-          const w = await fh.createWritable();
+          w = await fh.createWritable();
           await w.write(blob);
           await w.close();
           savedCount++;
         } catch (err) {
+          if (w && typeof w.abort === "function") {
+            try { await w.abort(); } catch { /* ignore */ }
+          }
           errors.push(`${name}: ${err.message || err}`);
         }
       }
@@ -1749,7 +1953,13 @@
     onConnection(connection) {
       if (ws === "online" && connection.ws !== "online" && latest.lines.length) interrupted = true;
       ({ api, ws } = connection);
-      if (api !== "online") health = null;
+      if (api !== "online") {
+        health = null;
+        clearTimeout(jobPollTimer);
+        jobPollTimer = null;
+        recoveredJobs = false;
+        syncedOverlayPrefs = false;
+      }
       controls();
       if (typeof syncPerfDock === "function") syncPerfDock();
     },
@@ -1765,7 +1975,26 @@
     },
     onHealth(snapshot) {
       health = snapshot;
-      maybeRecoverActiveJob();
+      if (snapshot?.instance_id) {
+        if (lastInstanceId && snapshot.instance_id !== lastInstanceId) {
+          jobsList = [];
+          activeJob = null;
+          expandedJobs.clear();
+          jobCardCache.clear();
+          recoveredJobs = false;
+          syncedOverlayPrefs = false;
+          renderJobGrid();
+        }
+        lastInstanceId = snapshot.instance_id;
+      }
+      const serverHasJob = !!(snapshot?.job && ACTIVE_JOB_STATUSES.has(snapshot.job.status)) || snapshot?.translator?.busy_mode === "job";
+      const localHasJob = _hasActiveServerJobs() || !!(activeJob && ACTIVE_JOB_STATUSES.has(activeJob.status));
+      const idMismatch = Boolean(snapshot?.job?.id && activeJob?.id && snapshot.job.id !== activeJob.id);
+      if ((!recoveredJobs || serverHasJob !== localHasJob || idMismatch) && !jobsFetchInFlight) {
+        maybeRecoverActiveJob(true);
+      } else if (!syncedOverlayPrefs) {
+        maybeSyncOverlayPrefs();
+      }
       controls();
     }
   });
@@ -2219,6 +2448,7 @@
     }
 
     let gpuPct = null;
+    let offloadPct = null;
     let gpuSub = "VRAM —";
     if (gpu.available && typeof gpu.gpu_util_pct === "number") {
       gpuPct = gpu.gpu_util_pct;
@@ -2227,8 +2457,8 @@
       const tempPart = gpu.temp_c != null ? ` · ${gpu.temp_c}°C` : "";
       gpuSub = `${usedG}/${totalG}G${tempPart}`;
     } else if (Array.isArray(speed.vram_status) && speed.vram_status.length > 0) {
-      gpuPct = Number(speed.vram_status[0].gpu_pct) || 0;
-      gpuSub = `模型 ${gpuPct}% GPU`;
+      offloadPct = Math.round(Number(speed.vram_status[0].gpu_pct) || 0);
+      gpuSub = `模型顯存 ${offloadPct}%`;
     }
 
     _setGauge("perfGpuArc", "perfGpuNeedle", gpuPct != null ? gpuPct / 100 : 0);
@@ -2245,7 +2475,11 @@
     if ($("perfPillDot")?.dataset) $("perfPillDot").dataset.state = dotState;
     if ($("perfPillText")) {
       const spTxt = cps > 0 ? `${Math.round(cps)} 字/s` : "0 字/s";
-      const gpTxt = gpuPct != null ? `GPU ${Math.round(gpuPct)}%` : "GPU —";
+      const gpTxt = gpuPct != null
+        ? `GPU ${Math.round(gpuPct)}%`
+        : offloadPct != null
+          ? `模型顯存 ${offloadPct}%`
+          : "GPU —";
       $("perfPillText").textContent = `${spTxt} · ${gpTxt}`;
     }
   }
@@ -2309,6 +2543,12 @@
     controls();
     syncPerfDock();
   };
+  window.addEventListener("beforeunload", event => {
+    if (fileUploading) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
   window.addEventListener("pagehide", () => {
     stopPerfPolling();
     kernel.disconnect();

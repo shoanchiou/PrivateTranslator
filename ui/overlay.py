@@ -56,7 +56,7 @@ THEMES: dict[str, dict[str, str]] = {
 }
 THEME_ORDER = ("yellow_white", "cyan_yellow")
 VALID_STYLES = ("card", "cinema")
-MAX_LINE_CHOICES = (1, 2, 4, 8)
+MAX_LINE_CHOICES = (1, 2, 3, 4, 5, 6, 7, 8)
 FONT_CHOICES: list[tuple[str, str]] = [
     ("微軟正黑體", "Microsoft JhengHei UI"),
     ("思源黑體 / Noto Sans TC", "Noto Sans TC"),
@@ -67,13 +67,13 @@ VALID_FONT_FAMILIES = frozenset(fam for _label, fam in FONT_CHOICES)
 
 
 def _apply_win32_click_through(hwnd: int, enabled: bool) -> bool:
-    """Toggle Win32 WS_EX_TRANSPARENT so mouse clicks pass cleanly through the overlay."""
+    """Toggle Win32 WS_EX_TRANSPARENT and verify the resulting extended style."""
     if sys.platform != "win32" or not hwnd:
         return False
     if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
-        return False
+        return True
     try:
-        user32 = ctypes.windll.user32
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
         GWL_EXSTYLE = -20
         WS_EX_LAYERED = 0x00080000
         WS_EX_TRANSPARENT = 0x00000020
@@ -85,15 +85,32 @@ def _apply_win32_click_through(hwnd: int, enabled: bool) -> bool:
         get_long.restype = ctypes.c_ssize_t
         set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
         set_long.restype = ctypes.c_ssize_t
+        user32.SetWindowPos.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.SetWindowPos.restype = ctypes.c_int
 
         ex_style = int(get_long(ctypes.c_void_p(hwnd), GWL_EXSTYLE))
         if enabled:
             new_style = ex_style | WS_EX_LAYERED | WS_EX_TRANSPARENT
         else:
             new_style = (ex_style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
-        set_long(ctypes.c_void_p(hwnd), GWL_EXSTYLE, new_style)
-        user32.SetWindowPos(ctypes.c_void_p(hwnd), 0, 0, 0, 0, 0, SWP_FLAGS)
-        return True
+
+        ctypes.set_last_error(0)
+        prev = int(set_long(ctypes.c_void_p(hwnd), GWL_EXSTYLE, new_style))
+        if prev == 0 and ctypes.get_last_error() != 0:
+            return False
+        swp_ok = user32.SetWindowPos(ctypes.c_void_p(hwnd), None, 0, 0, 0, 0, SWP_FLAGS)
+        if not swp_ok:
+            return False
+        actual = int(get_long(ctypes.c_void_p(hwnd), GWL_EXSTYLE))
+        return bool(actual & WS_EX_TRANSPARENT) == bool(enabled)
     except Exception:
         return False
 
@@ -468,6 +485,9 @@ class SubtitleOverlay(QWidget):
     visibility_changed = Signal(bool)
     hidden_by_user = Signal()
     click_through_changed = Signal(bool)
+    click_through_failed = Signal(str)
+    health_received = Signal(dict)
+    prefs_changed = Signal(dict)
 
     def __init__(self, host: str = "127.0.0.1", port: int = 18765) -> None:
         super().__init__()
@@ -510,6 +530,10 @@ class SubtitleOverlay(QWidget):
         self._closing = False
         self._allow_close = False
         self._stop_evt = threading.Event()
+        self._health_refresh_evt = threading.Event()
+        self._live_endpoint_sig = ""
+        self._live_provider_kind = ""
+        self._live_provider_name = ""
         self._last_status_style: tuple[str, str] | None = None
 
         self._hide_timer = QTimer(self)
@@ -523,6 +547,7 @@ class SubtitleOverlay(QWidget):
 
         self.caption_received.connect(self._on_caption)
         self.status_received.connect(self._on_status)
+        self.health_received.connect(self._on_health)
         self.ws_state_changed.connect(self._on_ws_state)
         self.action_error.connect(self._on_action_error)
         self.action_finished.connect(self._on_action_finished)
@@ -600,23 +625,35 @@ class SubtitleOverlay(QWidget):
         bar.addWidget(self._level_bar)
 
         self._status_lbl = QLabel("待機")
+        self._status_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._status_lbl.setMinimumWidth(42)
+        self._status_lbl.setMaximumWidth(150)
         self._status_lbl.setStyleSheet(
             "color: #CBD5E1; font-size: 12px; padding: 2px 8px;"
             "background: rgba(255,255,255,0.08); border-radius: 6px;"
         )
         bar.addWidget(self._status_lbl)
 
+        self._cloud_lbl = QLabel("雲端")
+        self._cloud_lbl.setToolTip("目前即時字幕使用遠端端點")
+        self._cloud_lbl.setStyleSheet(
+            "color: #FDBA74; font-size: 11px; font-weight: 600; padding: 1px 6px;"
+            "background: rgba(249,115,22,0.20); border: 1px solid rgba(251,146,60,0.45); border-radius: 6px;"
+        )
+        self._cloud_lbl.hide()
+        bar.addWidget(self._cloud_lbl)
+
         bar.addStretch(1)
 
-        console_btn = _make_tool_btn("控制台", "開啟 PrivateTranslator 主視窗")
-        console_btn.clicked.connect(
+        self._console_btn = _make_tool_btn("控制台", "開啟 PrivateTranslator 主視窗")
+        self._console_btn.clicked.connect(
             lambda: threading.Thread(
                 target=lambda: open_console_app_window(self._base_url + "/control/"),
                 daemon=True,
                 name="overlay-open-console",
             ).start()
         )
-        bar.addWidget(console_btn)
+        bar.addWidget(self._console_btn)
 
         self._theme_btn = _make_tool_btn(THEMES[self._theme]["label"], "切換字幕雙配色（黃/白 ↔ 青/黃）")
         self._theme_btn.clicked.connect(self._cycle_theme)
@@ -635,19 +672,21 @@ class SubtitleOverlay(QWidget):
         self._orig_btn.toggled.connect(self._on_toggle_original)
         bar.addWidget(self._orig_btn)
 
-        btn_font_down = _make_tool_btn("A-", "縮小字幕", 30)
-        btn_font_down.clicked.connect(lambda: self._adjust_font(-2))
-        bar.addWidget(btn_font_down)
+        self._font_down_btn = _make_tool_btn("A-", "縮小字幕", 30)
+        self._font_down_btn.clicked.connect(lambda: self._adjust_font(-2))
+        bar.addWidget(self._font_down_btn)
 
-        btn_font_up = _make_tool_btn("A+", "放大字幕", 30)
-        btn_font_up.clicked.connect(lambda: self._adjust_font(+2))
-        bar.addWidget(btn_font_up)
+        self._font_up_btn = _make_tool_btn("A+", "放大字幕", 30)
+        self._font_up_btn.clicked.connect(lambda: self._adjust_font(+2))
+        bar.addWidget(self._font_up_btn)
 
         self._gear_btn = _make_tool_btn("⚙", "字幕外觀細調（字體、順序、句數、透明度）", 28)
+        self._gear_btn.setAccessibleName("字幕外觀設定選單")
         self._gear_btn.clicked.connect(self._open_gear_menu)
         bar.addWidget(self._gear_btn)
 
         self._lock_btn = _make_tool_btn("", "鎖定字幕（開啟滑鼠穿透，滑鼠可穿透浮窗點選底層視窗；從右下角系統匣右鍵解鎖）", 30)
+        self._lock_btn.setAccessibleName("鎖定字幕（滑鼠穿透）")
         self._lock_btn.setIcon(_build_lock_icon(self._click_through))
         self._lock_btn.setIconSize(QSize(15, 15))
         self._lock_btn.setCheckable(True)
@@ -656,6 +695,7 @@ class SubtitleOverlay(QWidget):
         bar.addWidget(self._lock_btn)
 
         self._pin_btn = _make_tool_btn("", "固定工具列（停用滑鼠離開自動隱藏）", 30)
+        self._pin_btn.setAccessibleName("固定工具列")
         self._pin_btn.setIcon(_build_pin_icon())
         self._pin_btn.setIconSize(QSize(15, 15))
         self._pin_btn.setCheckable(True)
@@ -663,9 +703,10 @@ class SubtitleOverlay(QWidget):
         self._pin_btn.toggled.connect(self._on_toggle_pin)
         bar.addWidget(self._pin_btn)
 
-        btn_close = _make_tool_btn("×", "隱藏至系統匣（背景服務仍繼續運作）", 28)
-        btn_close.clicked.connect(self.close)
-        bar.addWidget(btn_close)
+        self._close_btn = _make_tool_btn("×", "隱藏至系統匣（背景服務仍繼續運作）", 28)
+        self._close_btn.setAccessibleName("隱藏字幕浮窗至系統匣")
+        self._close_btn.clicked.connect(self.close)
+        bar.addWidget(self._close_btn)
 
         tb_layout.addLayout(bar)
 
@@ -685,6 +726,17 @@ class SubtitleOverlay(QWidget):
         self._grip.setFixedSize(14, 14)
         self._grip.setStyleSheet("background: transparent;")
         self._position_grip()
+        self._update_toolbar_compact()
+
+    def _update_toolbar_compact(self) -> None:
+        compact = self.width() < 660
+        very_narrow = self.width() < 520
+        for attr in ("_theme_btn", "_style_btn", "_orig_btn", "_font_down_btn", "_font_up_btn"):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.setVisible(not compact)
+        if hasattr(self, "_level_bar"):
+            self._level_bar.setVisible(not very_narrow)
 
     def _position_grip(self) -> None:
         if hasattr(self, "_grip"):
@@ -726,17 +778,21 @@ class SubtitleOverlay(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._position_grip()
+        self._update_toolbar_compact()
         if hasattr(self, "_canvas"):
             self._canvas.update()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._position_grip()
+        self._update_toolbar_compact()
         if self._click_through:
             try:
-                _apply_win32_click_through(int(self.winId()), True)
+                ok = _apply_win32_click_through(int(self.winId()), True)
             except Exception:
-                pass
+                ok = False
+            if not ok:
+                self._rollback_click_through("重新套用滑鼠穿透失敗，已自動恢復操作列")
         self.visibility_changed.emit(True)
 
     def hideEvent(self, event) -> None:
@@ -759,7 +815,31 @@ class SubtitleOverlay(QWidget):
         if self._click_through:
             if self._style == "cinema" or self._opacity <= 0.01:
                 return
-        elif (self._style == "cinema" and not toolbar_visible) or self._opacity <= 0.01:
+        elif self._style == "cinema":
+            if not self.underMouse():
+                if not toolbar_visible:
+                    return
+                painter = QPainter(self)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                tb_rect = self._toolbar_wrap.geometry().adjusted(-6, -4, 6, 4)
+                tb_rect = tb_rect.intersected(self.rect().adjusted(1, 1, -1, -1))
+                path = QPainterPath()
+                path.addRoundedRect(tb_rect, 10, 10)
+                tb_alpha = max(120, int(round(self._opacity * 255)))
+                painter.fillPath(path, QColor(15, 17, 23, tb_alpha))
+                painter.setPen(QPen(QColor(255, 255, 255, 36), 1))
+                painter.drawPath(path)
+                return
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            path = QPainterPath()
+            rect = self.rect().adjusted(1, 1, -1, -1)
+            path.addRoundedRect(rect, 12, 12)
+            painter.fillPath(path, QColor(15, 17, 23, 86))
+            painter.setPen(QPen(QColor(255, 255, 255, 44), 1))
+            painter.drawPath(path)
+            return
+        elif self._opacity <= 0.01:
             if not (self.underMouse() or toolbar_visible):
                 return
             painter = QPainter(self)
@@ -774,8 +854,7 @@ class SubtitleOverlay(QWidget):
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        eff_opacity = 0.55 if (self._style == "cinema" and self._opacity <= 0.01) else self._opacity
-        alpha = int(round(eff_opacity * 255))
+        alpha = int(round(self._opacity * 255))
         path = QPainterPath()
         rect = self.rect().adjusted(1, 1, -1, -1)
         path.addRoundedRect(rect, 12, 12)
@@ -804,42 +883,77 @@ class SubtitleOverlay(QWidget):
             )
         self.update()
 
+    def _sync_lock_btn(self) -> None:
+        if not hasattr(self, "_lock_btn"):
+            return
+        blocked = self._lock_btn.blockSignals(True)
+        self._lock_btn.setChecked(self._click_through)
+        self._lock_btn.setIcon(_build_lock_icon(self._click_through))
+        self._lock_btn.setAccessibleName("解除滑鼠穿透鎖定" if self._click_through else "鎖定字幕（滑鼠穿透）")
+        self._lock_btn.blockSignals(blocked)
+
+    def _rollback_click_through(self, reason: str) -> None:
+        was_locked = self._click_through
+        self._click_through = False
+        self._sync_lock_btn()
+        if hasattr(self, "_grip"):
+            self._grip.show()
+        self._show_toolbar()
+        self.update()
+        if was_locked:
+            self.click_through_changed.emit(False)
+            self.prefs_changed.emit(self.get_prefs())
+        self.click_through_failed.emit(reason)
+
     def set_click_through(self, enabled: bool) -> bool:
         target = bool(enabled)
         changed = target != self._click_through
+        try:
+            ok = _apply_win32_click_through(int(self.winId()), target)
+        except Exception:
+            ok = False
+        if not ok:
+            self._sync_lock_btn()
+            if self._click_through:
+                if hasattr(self, "_toolbar_wrap"):
+                    self._toolbar_wrap.hide()
+                if hasattr(self, "_grip"):
+                    self._grip.hide()
+            else:
+                if hasattr(self, "_grip"):
+                    self._grip.show()
+                self._show_toolbar()
+            self.update()
+            self.click_through_failed.emit("無法切換滑鼠穿透鎖定（Windows 視窗旗標套用失敗）")
+            return self._click_through
+
         self._click_through = target
-        if hasattr(self, "_lock_btn"):
-            blocked = self._lock_btn.blockSignals(True)
-            self._lock_btn.setChecked(self._click_through)
-            self._lock_btn.setIcon(_build_lock_icon(self._click_through))
-            self._lock_btn.blockSignals(blocked)
+        self._sync_lock_btn()
         if self._click_through:
             self._hide_timer.stop()
             if hasattr(self, "_toolbar_wrap"):
                 self._toolbar_wrap.hide()
             if hasattr(self, "_grip"):
                 self._grip.hide()
+            QTimer.singleShot(0, self._reapply_click_through_if_locked)
         else:
             if hasattr(self, "_grip"):
                 self._grip.show()
             self._show_toolbar()
-        try:
-            _apply_win32_click_through(int(self.winId()), self._click_through)
-        except Exception:
-            pass
-        if self._click_through:
-            QTimer.singleShot(0, self._reapply_click_through_if_locked)
         self.update()
         if changed:
             self.click_through_changed.emit(self._click_through)
+            self.prefs_changed.emit(self.get_prefs())
         return self._click_through
 
     def _reapply_click_through_if_locked(self) -> None:
         if self._click_through and not self._closing:
             try:
-                _apply_win32_click_through(int(self.winId()), True)
+                ok = _apply_win32_click_through(int(self.winId()), True)
             except Exception:
-                pass
+                ok = False
+            if not ok:
+                self._rollback_click_through("重新套用滑鼠穿透失敗，已自動恢復操作列")
 
     def get_prefs(self) -> dict:
         return {
@@ -887,12 +1001,15 @@ class SubtitleOverlay(QWidget):
             self.set_click_through(prefs["click_through"])
         if persist:
             self._save_geometry_and_prefs()
-        return self.get_prefs()
+        snapshot = self.get_prefs()
+        self.prefs_changed.emit(snapshot)
+        return snapshot
 
     def _toggle_style(self) -> None:
         self._style = "cinema" if self._style == "card" else "card"
         self._apply_styles()
         self._save_geometry_and_prefs()
+        self.prefs_changed.emit(self.get_prefs())
 
     def _open_gear_menu(self) -> None:
         menu = QMenu(self)
@@ -906,6 +1023,28 @@ class SubtitleOverlay(QWidget):
             act.triggered.connect(lambda _c, k=key: self.apply_prefs({"style": k}))
             style_grp.addAction(act)
             style_menu.addAction(act)
+
+        theme_menu = menu.addMenu("字幕配色")
+        theme_grp = QActionGroup(theme_menu)
+        for key in THEME_ORDER:
+            act = QAction(THEMES[key]["label"], theme_menu, checkable=True)
+            act.setChecked(self._theme == key)
+            act.triggered.connect(lambda _c, k=key: self.apply_prefs({"theme": k}))
+            theme_grp.addAction(act)
+            theme_menu.addAction(act)
+
+        orig_act = QAction("顯示日文原文", menu, checkable=True)
+        orig_act.setChecked(self._show_original)
+        orig_act.triggered.connect(lambda checked: self.apply_prefs({"show_original": bool(checked)}))
+        menu.addAction(orig_act)
+
+        size_menu = menu.addMenu("字幕大小")
+        act_down = QAction("縮小（A-）", size_menu)
+        act_down.triggered.connect(lambda: self._adjust_font(-2))
+        act_up = QAction("放大（A+）", size_menu)
+        act_up.triggered.connect(lambda: self._adjust_font(+2))
+        size_menu.addAction(act_down)
+        size_menu.addAction(act_up)
 
         order_menu = menu.addMenu("雙語排列順序")
         order_grp = QActionGroup(order_menu)
@@ -1109,21 +1248,46 @@ class SubtitleOverlay(QWidget):
         else:
             self._toggle_btn.setText("▶ 開始")
 
+    def _on_health(self, data: dict) -> None:
+        tr = data.get("translator") if isinstance(data, dict) else None
+        if not isinstance(tr, dict):
+            return
+        self._live_endpoint_sig = str(tr.get("live_endpoint_sig") or "")
+        self._live_provider_kind = str(tr.get("live_provider_kind") or "")
+        self._live_provider_name = str(tr.get("live_provider_name") or tr.get("live_model") or "")
+        is_remote = self._live_provider_kind == "openai_compat"
+        if hasattr(self, "_cloud_lbl"):
+            self._cloud_lbl.setVisible(is_remote)
+            if is_remote:
+                label = self._live_provider_name or "遠端模型"
+                self._cloud_lbl.setToolTip(f"目前即時字幕使用遠端端點：{label}")
+
     def _on_toggle_clicked(self) -> None:
         if self._busy:
             return
+        is_stopping = bool(self._running or self._starting)
+        sig = self._live_endpoint_sig
+        if not is_stopping and not sig:
+            self._health_refresh_evt.set()
+            self.action_error.emit("正在同步模型端點狀態，請稍候再按開始")
+            return
         self._busy = True
         self._toggle_btn.setEnabled(False)
-        target = "/v1/live/stop" if (self._running or self._starting) else "/v1/live/start"
-        if target.endswith("start"):
+        target = "/v1/live/stop" if is_stopping else "/v1/live/start"
+        if not is_stopping:
             self._status_lbl.setText("預熱中…")
 
         def _worker() -> None:
             try:
-                timeout = 60.0 if target.endswith("start") else 10.0
+                timeout = 60.0 if not is_stopping else 10.0
                 with httpx.Client(timeout=timeout) as client:
-                    resp = client.post(self._base_url + target)
+                    if is_stopping:
+                        resp = client.post(self._base_url + target)
+                    else:
+                        resp = client.post(self._base_url + target, json={"expected_endpoint_sig": sig})
                     if resp.status_code >= 400:
+                        if resp.status_code == 409:
+                            self._health_refresh_evt.set()
                         detail = resp.text
                         try:
                             detail = resp.json().get("detail", detail)
@@ -1142,26 +1306,32 @@ class SubtitleOverlay(QWidget):
     def _on_toggle_original(self, checked: bool) -> None:
         self._show_original = bool(checked)
         self._apply_styles()
+        self.prefs_changed.emit(self.get_prefs())
 
     def _on_toggle_pin(self, checked: bool) -> None:
         self._pinned_toolbar = bool(checked)
         if self._pinned_toolbar:
             self._show_toolbar()
+        self.update()
 
     def _cycle_theme(self) -> None:
         idx = THEME_ORDER.index(self._theme) if self._theme in THEME_ORDER else 0
         self._theme = THEME_ORDER[(idx + 1) % len(THEME_ORDER)]
         self._apply_styles()
+        self.prefs_changed.emit(self.get_prefs())
 
     def _adjust_font(self, delta: int) -> None:
         self._font_size = max(14, min(44, self._font_size + delta))
         self._apply_styles()
+        self.prefs_changed.emit(self.get_prefs())
 
     def _adjust_opacity(self, delta: float) -> None:
         self._opacity = max(0.0, min(0.98, round(self._opacity + delta, 2)))
         self.update()
+        self.prefs_changed.emit(self.get_prefs())
 
     def _poll_status_loop(self) -> None:
+        tick = 0
         with httpx.Client(timeout=2.0) as client:
             while not self._stop_evt.is_set():
                 try:
@@ -1170,6 +1340,15 @@ class SubtitleOverlay(QWidget):
                         self.status_received.emit(resp.json())
                 except Exception:
                     pass
+                if tick % 10 == 0 or self._health_refresh_evt.is_set():
+                    self._health_refresh_evt.clear()
+                    try:
+                        hresp = client.get(f"{self._base_url}/health")
+                        if hresp.status_code == 200:
+                            self.health_received.emit(hresp.json())
+                    except Exception:
+                        pass
+                tick += 1
                 self._stop_evt.wait(0.15)
 
     def _ws_loop(self) -> None:

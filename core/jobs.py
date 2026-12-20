@@ -430,7 +430,8 @@ class JobManager:
             limit_mb = max_bytes // (1024 * 1024)
             raise PayloadTooLargeError(f"檔案大小超過上限（{limit_mb} MiB）")
 
-        if len(self._queue) >= MAX_QUEUED_JOBS:
+        running_slots = 1 if self._active_job_id is not None else 0
+        if running_slots + len(self._queue) + len(self._uploading_ids) >= MAX_QUEUED_JOBS + 1:
             raise ValueError(f"排隊任務已達上限（最多 {MAX_QUEUED_JOBS} 筆），請等部分完成後再加入")
 
         self.output_root.mkdir(parents=True, exist_ok=True)
@@ -528,6 +529,9 @@ class JobManager:
             await asyncio.to_thread(fh.flush)
             fh.close()
             fh = None
+
+            if self._shutting_down or job._cancel_event.is_set() or cancel_evt.is_set():
+                raise asyncio.CancelledError("上傳已取消")
 
             if total == 0:
                 raise ValueError("上傳檔案不可為空")

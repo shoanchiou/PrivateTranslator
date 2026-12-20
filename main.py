@@ -205,6 +205,10 @@ class ApplicationController(QObject):
         overlay.hidden_by_user.connect(self._on_hidden_by_user)
         if hasattr(overlay, "click_through_changed"):
             overlay.click_through_changed.connect(self._on_click_through_changed)
+        if hasattr(overlay, "click_through_failed"):
+            overlay.click_through_failed.connect(self._on_click_through_failed)
+        if hasattr(overlay, "prefs_changed"):
+            overlay.prefs_changed.connect(self._on_overlay_prefs_changed)
 
         self._tray = QSystemTrayIcon(app_icon, qt_app)
         self._tray.setToolTip("PrivateTranslator")
@@ -357,6 +361,20 @@ class ApplicationController(QObject):
                 "已開啟滑鼠穿透鎖定；要解鎖請對右下角系統匣圖示按右鍵取消勾選「鎖定字幕（滑鼠穿透）」。",
                 QSystemTrayIcon.MessageIcon.Information,
             )
+
+    def _on_click_through_failed(self, msg: str) -> None:
+        blocked = self._click_through_action.blockSignals(True)
+        self._click_through_action.setChecked(self._click_through)
+        self._click_through_action.blockSignals(blocked)
+        self._show_tray_message(
+            "PrivateTranslator",
+            str(msg),
+            QSystemTrayIcon.MessageIcon.Warning,
+        )
+
+    def _on_overlay_prefs_changed(self, prefs: dict) -> None:
+        if isinstance(prefs, dict):
+            self._prefs_snapshot = dict(prefs)
 
     def _on_set_click_through(self, locked: bool) -> None:
         if hasattr(self._overlay, "set_click_through"):

@@ -1875,7 +1875,7 @@ class Translator:
                 "vram_status": self._vram_status,
             }
         age_sec = round(max(0.0, time.monotonic() - float(last["updated_at"])), 1)
-        is_active = self._session_mode is not None or age_sec <= 8.0
+        is_active = age_sec <= 8.0
         return {
             "chars_per_sec": float(last["chars_per_sec"]) if is_active else 0.0,
             "last_chars_per_sec": float(last["chars_per_sec"]),

@@ -495,11 +495,14 @@ class LivePipeline:
                 self._stale_capture = None
 
             token = self.translator.acquire_session("live")
-            if expected_endpoint_sig is not None:
-                actual_sig = self.translator.get_profile_for_mode("live").endpoint_signature()
-                if actual_sig != expected_endpoint_sig:
+            live_prof = self.translator.get_profile_for_mode("live")
+            if expected_endpoint_sig is None:
+                if live_prof.kind == "openai_compat":
                     self.translator.release_session(token)
-                    raise EndpointMismatchError("即時字幕模型端點已在其他視窗變更，請重新整理後再開始收音")
+                    raise EndpointMismatchError("目前即時字幕為遠端端點，請從控制台或浮窗確認目前模型後再開始收音")
+            elif live_prof.endpoint_signature() != expected_endpoint_sig:
+                self.translator.release_session(token)
+                raise EndpointMismatchError("即時字幕模型端點已在其他視窗變更，請重新整理後再開始收音")
             self._session_token = token
 
             loop = asyncio.get_running_loop()

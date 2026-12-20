@@ -126,7 +126,7 @@ def _validate_local_request(headers: Any, scope: dict[str, Any], fallback_port: 
     return True, ""
 
 
-async def _read_json_body(request: Request, max_bytes: int = _MAX_JSON_BYTES) -> Any:
+async def _read_json_body(request: Request, max_bytes: int = _MAX_JSON_BYTES, allow_empty: bool = False) -> Any:
     raw_len = request.headers.get("content-length")
     if raw_len is not None:
         try:
@@ -144,7 +144,9 @@ async def _read_json_body(request: Request, max_bytes: int = _MAX_JSON_BYTES) ->
         if len(buf) > max_bytes:
             raise HTTPException(status_code=413, detail=f"請求內容超過 {max_bytes} 位元組上限")
 
-    if not buf:
+    if not buf or (allow_empty and not buf.strip()):
+        if allow_empty:
+            return None
         raise HTTPException(status_code=400, detail="請求內容不可為空")
     try:
         return json.loads(buf.decode("utf-8"))
@@ -420,14 +422,8 @@ def create_app() -> FastAPI:
     async def live_start(request: Request):
         _ensure_not_shutting_down()
         expected_endpoint_sig: str | None = None
-        raw_body = await request.body()
-        if raw_body and raw_body.strip():
-            if len(raw_body) > 4096:
-                raise HTTPException(status_code=413, detail="請求內容過大")
-            try:
-                parsed = json.loads(raw_body.decode("utf-8"))
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail="無效的 JSON 內容") from exc
+        parsed = await _read_json_body(request, max_bytes=4096, allow_empty=True)
+        if parsed is not None:
             if not isinstance(parsed, dict):
                 raise HTTPException(status_code=400, detail="請求內容必須是 JSON 物件")
             if "expected_endpoint_sig" in parsed and parsed["expected_endpoint_sig"] is not None:

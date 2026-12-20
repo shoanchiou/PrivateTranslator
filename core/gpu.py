@@ -11,6 +11,7 @@ import time
 from typing import Any
 
 _CACHE_LOCK = threading.Lock()
+_PROBE_LOCK = threading.Lock()
 _CACHE_AT = 0.0
 _CACHE_TTL = 2.5
 _CACHE_VALUE: dict[str, Any] = {"available": False}
@@ -76,12 +77,18 @@ def get_gpu_telemetry() -> dict[str, Any]:
         if _CACHE_AT > 0.0 and (now - _CACHE_AT) < _CACHE_TTL:
             return dict(_CACHE_VALUE)
 
-    result = _probe_nvidia_smi()
-    with _CACHE_LOCK:
-        _CACHE_VALUE = result
-        _CACHE_AT = time.monotonic()
-        _CACHE_TTL = 2.5 if result.get("available") else 30.0
-        return dict(_CACHE_VALUE)
+    with _PROBE_LOCK:
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            if _CACHE_AT > 0.0 and (now - _CACHE_AT) < _CACHE_TTL:
+                return dict(_CACHE_VALUE)
+
+        result = _probe_nvidia_smi()
+        with _CACHE_LOCK:
+            _CACHE_VALUE = result
+            _CACHE_AT = time.monotonic()
+            _CACHE_TTL = 2.5 if result.get("available") else 30.0
+            return dict(_CACHE_VALUE)
 
 
 async def get_gpu_telemetry_async() -> dict[str, Any]:
