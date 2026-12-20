@@ -3,6 +3,14 @@ __pycache__/
 *.pyc
 output/
 models/
+secrets.local.json*
+*.local.json
+*.local.json.tmp
+*.tmp
+.env
+.env.*
+!.env.example
+.ipynb_checkpoints/
 .pytest_cache/
 *.log
 .DS_Store

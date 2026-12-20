@@ -95,8 +95,8 @@
   let live = {}, health, api = "connecting", ws = "connecting";
   let pending = "", failure = "";
   const file = location.protocol === "file:";
-  const demo = { name: "範例", lines: examples };
-  let latest = { name: "", lines: [] };
+  const demo = { name: "範例", lines: examples, sessionId: -1 };
+  let latest = { name: "", lines: [], sessionId: null };
   const sessions = [latest];
   let current = latest, selected = null, matches = 0;
   let needsSession = true, interrupted = false, serial = 0;
@@ -223,15 +223,17 @@
   };
 
   // The kernel counts captions across starts, but audio time resets per capture.
-  function beginSession() {
+  function beginSession(sessionId = null) {
     const reviewing = current !== demo && (current !== latest || selected);
     needsSession = false;
     interrupted = false;
     activeDraft = null;
     finalizedKeys.clear();
     if (latest.lines.length) {
-      latest = { lines: [] };
+      latest = { lines: [], sessionId };
       sessions.push(latest);
+    } else {
+      latest.sessionId = sessionId;
     }
     latest.name = "第 " + (++serial) + " 次收音";
     if (reviewing) {
@@ -244,6 +246,8 @@
     const key = sess + ":" + line.id;
     const rev = line.revision ?? 0;
 
+    if (!needsSession && latest.sessionId !== null && sess < latest.sessionId) return;
+
     if (line.state === "draft" || line.state === "streaming") {
       if (finalizedKeys.has(key)) return;
       if (activeDraft) {
@@ -253,7 +257,11 @@
         if (sess === curSess && line.id < activeDraft.id) return;
         if (sess === curSess && line.id === activeDraft.id && rev < curRev) return;
       }
-      if (current === demo || needsSession) beginSession();
+      if (current === demo || needsSession || (latest.sessionId !== null && sess > latest.sessionId)) {
+        beginSession(sess);
+      } else if (latest.sessionId === null) {
+        latest.sessionId = sess;
+      }
       activeDraft = line;
       if (current === latest) preview();
       return;
@@ -263,27 +271,49 @@
     finalizedKeys.add(key);
     if (activeDraft) {
       const curSess = activeDraft.session_id ?? 0;
-      if (sess === curSess && activeDraft.id <= line.id) activeDraft = null;
+      if (sess === curSess && activeDraft.id === line.id) activeDraft = null;
     }
 
-    const last = latest.lines.at(-1);
-    if (interrupted && live.running && last && !needsSession) {
-      beginSession();
+    if (interrupted && live.running && latest.lines.length && !needsSession) {
+      beginSession(sess);
       finalizedKeys.add(key);
       toast("字幕曾中斷，後續紀錄另開場次");
-    } else if (current === demo || needsSession || (last && (line.start_ms < last.start_ms || line.id < last.id))) {
-      beginSession();
+    } else if (current === demo || needsSession || (latest.sessionId !== null && sess > latest.sessionId)) {
+      beginSession(sess);
       finalizedKeys.add(key);
+    } else if (latest.sessionId === null) {
+      latest.sessionId = sess;
     }
     interrupted = false;
-    latest.lines.push(line);
-    if (current === latest) {
-      const follow = !selected && !$("search").value.trim() &&
-        table.scrollHeight - table.clientHeight - table.scrollTop <= 48;
-      appendRow(line, latest.lines.length - 1);
-      summary();
-      if (follow) scrollToLatest();
-      preview();
+
+    const lastLine = latest.lines.at(-1);
+    const inOrder = !lastLine || line.id > lastLine.id;
+    if (inOrder) {
+      latest.lines.push(line);
+      if (current === latest) {
+        const follow = !selected && !$("search").value.trim() &&
+          table.scrollHeight - table.clientHeight - table.scrollTop <= 48;
+        appendRow(line, latest.lines.length - 1);
+        summary();
+        if (follow) scrollToLatest();
+        preview();
+      }
+    } else {
+      const pos = latest.lines.findIndex(x => x.id >= line.id);
+      if (pos >= 0 && latest.lines[pos].id === line.id) {
+        latest.lines[pos] = line;
+      } else if (pos >= 0) {
+        latest.lines.splice(pos, 0, line);
+      } else {
+        latest.lines.push(line);
+      }
+      if (current === latest) {
+        const follow = !selected && !$("search").value.trim() &&
+          table.scrollHeight - table.clientHeight - table.scrollTop <= 48;
+        renderRows();
+        if (follow) scrollToLatest();
+        preview();
+      }
     }
   }
 
@@ -347,7 +377,7 @@
         add("VAD 等待 (P50/P95)", fmt(t.vad_wait_ms));
         add("ASR 耗時 (P50/P95)", fmt(t.asr_ms));
         add("首字 TTFT (P50/P95)", fmt(t.ttft_ms));
-        add("端到端 (P50/P95)", fmt(t.total_ms));
+        add("後端完成延遲 (P50/P95)", fmt(t.total_ms));
         add("強制切段／譯佇捨棄", `${t.forced_split_count ?? 0} / ${t.translate_dropped ?? 0}`);
       }
       add("音訊溢位", live.raw_overflow_count);
@@ -440,7 +470,7 @@
       const nemAvail = !!live.nemotron_available;
       if (nemOpt) {
         nemOpt.disabled = !nemAvail;
-        nemOpt.textContent = nemAvail ? "Nemotron 3.5 串流（低延遲）" : "Nemotron 3.5（尚未安裝）";
+        nemOpt.textContent = nemAvail ? "Nemotron 3.5 串流（實驗性）" : "Nemotron 3.5（尚未安裝）";
       }
       if (live.asr_engine && engineSel.value !== live.asr_engine) {
         engineSel.value = live.asr_engine;
@@ -455,12 +485,53 @@
     if ($("diagnostics").open) diagnose();
   }
 
-  // --- M2/M3: 統一互斥狀態、文字精翻、術語表抽屜、檔案翻譯 ---
+  // --- M2/M3: 統一互斥狀態、文字精翻（依端點隔離上文）、術語表抽屜、檔案翻譯 ---
   let trBusy = false;
-  let trContext = [];
+  const trContextStore = new Map();
+  let lastTrProviderSig = "";
   let trContextRev = 0;
   let trLastLines = [];
+  let trLastLinesProviderSig = "";
   let glossDraft = {};
+
+  function currentTrProviderInfo() {
+    const mode = $("trMode")?.value || "quality";
+    const tr = health?.translator;
+    const isQuality = mode === "quality";
+    const kind = isQuality ? (tr?.quality_provider_kind || "ollama") : (tr?.live_provider_kind || "ollama");
+    const promptStyle = isQuality ? (tr?.quality_prompt_style || "galtransl") : (tr?.live_prompt_style || "sakura");
+    const serverSig = (isQuality ? tr?.quality_endpoint_sig : tr?.live_endpoint_sig) || "";
+    const sig = serverSig || (kind + ":" + mode);
+    const name = isQuality
+      ? (tr?.quality_provider_name || tr?.quality_model || "GalTransl-v4-4B")
+      : (tr?.live_provider_name || tr?.live_model || "Sakura-1.5B");
+    return { mode, kind, promptStyle, sig, serverSig, name };
+  }
+
+  function _clearTrLineSigs() {
+    for (const l of trLastLines) {
+      if (l) l.provider_sig = "";
+    }
+    trLastLinesProviderSig = "";
+  }
+
+  function _getActiveTrContext() {
+    const info = currentTrProviderInfo();
+    if (lastTrProviderSig && lastTrProviderSig !== info.sig) {
+      // A3 privacy isolation: switching to remote or across remote endpoints never inherits prior context.
+      if (info.kind === "openai_compat" || lastTrProviderSig.startsWith("openai_compat:")) {
+        trContextStore.delete(info.sig);
+        trContextRev++;
+      }
+    }
+    lastTrProviderSig = info.sig;
+    if (!trContextStore.has(info.sig)) trContextStore.set(info.sig, []);
+    return trContextStore.get(info.sig);
+  }
+
+  function _setActiveTrContext(sig, list) {
+    trContextStore.set(sig, list);
+  }
 
   const MEDIA_EXTS = new Set(["mp3", "wav", "mp4", "mkv"]);
   const SUB_EXTS = new Set(["srt", "vtt", "lrc"]);
@@ -519,17 +590,20 @@
     $("trLiveBusy").textContent = blocked ? busyReason(busyMode) : "";
     $("trLiveBusy").hidden = !blocked;
     $("trSubmit").disabled = file || !available() || blocked || trBusy;
-    $("trModelHint").textContent = $("trMode").value === "quality"
-      ? "精翻模型：GalTransl-v4-4B"
-      : "快速模型：Sakura-1.5B";
-    $("trCtxInfo").textContent = "上文紀錄：" + trContext.length + " 句";
+    const info = currentTrProviderInfo();
+    const activeCtx = _getActiveTrContext();
+    const tag = info.kind === "openai_compat" ? "（遠端）" : "";
+    $("trModelHint").textContent = (info.mode === "quality" ? "精翻引擎：" : "快速引擎：") + info.name + tag;
+    $("trCtxInfo").textContent = "上文紀錄：" + activeCtx.length + " 句" + (info.kind === "openai_compat" ? "（遠端隔離）" : "");
   }
   $("trMode").onchange = syncTranslateAvailability;
   $("trClearCtx").onclick = () => {
-    trContext = [];
+    const info = currentTrProviderInfo();
+    _setActiveTrContext(info.sig, []);
+    _clearTrLineSigs();
     trContextRev++;
     syncTranslateAvailability();
-    toast("已清空翻譯上文");
+    toast("已清空當前引擎翻譯上文");
   };
 
   function showTrError(msg) {
@@ -594,7 +668,15 @@
       showTrError(busyReason(busyMode));
       return;
     }
-    const mode = $("trMode").value;
+    const info = currentTrProviderInfo();
+    if (!info.serverSig) {
+      kernel.retry();
+      showTrError("正在同步最新引擎狀態，請稍候再按一次重譯。");
+      return;
+    }
+    const mode = info.mode;
+    const provSig = info.serverSig;
+    const sourceLang = info.promptStyle === "general" ? "auto" : "ja";
     const keepCtx = $("trKeepContext").checked;
     const useGloss = $("trUseGlossary").checked;
     const ctxRevAtStart = trContextRev;
@@ -603,15 +685,20 @@
     showTrError("");
     controls();
     try {
+      // R2 per-line privacy isolation: only include prior lines produced by the exact same endpoint signature.
       const prior = keepCtx
-        ? trLastLines.slice(Math.max(0, idx - 6), idx).filter(l => l.ja && l.zh_tw && l.ok !== false && !l.truncated).map(l => ({ ja: l.ja, zh_tw: l.zh_tw }))
+        ? trLastLines
+            .slice(Math.max(0, idx - 6), idx)
+            .filter(l => l.ja && l.zh_tw && l.ok !== false && !l.truncated && l.provider_sig === provSig)
+            .map(l => ({ ja: l.ja, zh_tw: l.zh_tw }))
         : [];
       const res = await kernel.translate({
         text: target.ja,
         mode,
-        source_lang: "ja",
+        source_lang: sourceLang,
         context: prior,
-        use_glossary: useGloss
+        use_glossary: useGloss,
+        expected_endpoint_sig: provSig
       });
       const updated = res.lines?.[0];
       if (updated) {
@@ -620,22 +707,34 @@
           zh_tw: updated.zh_tw,
           ok: updated.ok !== false,
           truncated: !!updated.truncated,
-          error: updated.error || null
+          error: updated.error || null,
+          provider_sig: ctxRevAtStart === trContextRev ? provSig : ""
         };
         renderTrLines(trLastLines);
-        // Keep trContext synchronized with manual retranslations when context wasn't cleared mid-flight.
         if (keepCtx && ctxRevAtStart === trContextRev) {
+          let ctxList = trContextStore.get(provSig) || [];
           if (updated.ok !== false && !updated.truncated) {
-            const matchIdx = trContext.findIndex(c => c.ja === target.ja);
-            if (matchIdx >= 0) trContext[matchIdx] = { ja: target.ja, zh_tw: updated.zh_tw };
+            const matchIdx = ctxList.findIndex(c => c.ja === target.ja);
+            if (matchIdx >= 0) ctxList[matchIdx] = { ja: target.ja, zh_tw: updated.zh_tw };
           } else {
-            trContext = trContext.filter(c => c.ja !== target.ja);
+            ctxList = ctxList.filter(c => c.ja !== target.ja);
           }
+          _setActiveTrContext(provSig, ctxList);
         }
-        write("trStats", (res.mode === "quality" ? "GalTransl-4B" : "Sakura-1.5B") + " · " + Math.round(res.elapsed_ms) + " ms" + (res.degraded_cpu ? " · CPU 降級" : ""));
+        const label = res.provider_name || res.model || (res.mode === "quality" ? "GalTransl-4B" : "Sakura-1.5B");
+        const parts = [label, Math.round(res.elapsed_ms) + " ms"];
+        if (res.used_fallback_provider) parts.push("已自動回退本機");
+        if (res.degraded_cpu) parts.push("CPU 降級");
+        write("trStats", parts.join(" · "));
         toast(updated.ok === false ? "單句重譯失敗，已保留原文" : "已完成單句重譯");
       }
     } catch (err) {
+      if (err.status === 409 && /其他分頁變更/.test(err.message || "")) {
+        trContextStore.clear();
+        _clearTrLineSigs();
+        trContextRev++;
+        kernel.retry();
+      }
       showTrError(err.message);
     } finally {
       trBusy = false;
@@ -649,10 +748,18 @@
       showTrError("請先輸入或貼上日文文字。");
       return;
     }
-    const mode = $("trMode").value;
+    const info = currentTrProviderInfo();
+    if (!info.serverSig) {
+      kernel.retry();
+      showTrError("正在同步最新引擎狀態，請稍候再按一次翻譯。");
+      return;
+    }
+    const mode = info.mode;
+    const provSig = info.serverSig;
+    const sourceLang = info.promptStyle === "general" ? "auto" : "ja";
     const keepCtx = $("trKeepContext").checked;
     const useGloss = $("trUseGlossary").checked;
-    const ctxSnapshot = keepCtx ? trContext.slice(-6) : [];
+    const ctxSnapshot = keepCtx ? _getActiveTrContext().slice(-6) : [];
     const ctxRevAtStart = trContextRev;
 
     trBusy = true;
@@ -663,25 +770,45 @@
       const res = await kernel.translate({
         text,
         mode,
-        source_lang: "ja",
+        source_lang: sourceLang,
         context: ctxSnapshot,
-        use_glossary: useGloss
+        use_glossary: useGloss,
+        expected_endpoint_sig: provSig
       });
-      renderTrLines(res.lines || []);
-      if (keepCtx && ctxRevAtStart === trContextRev) {
-        const added = (res.lines || [])
-          .filter(l => l.ja && l.zh_tw && l.ok !== false && !l.truncated)
-          .map(l => ({ ja: l.ja, zh_tw: l.zh_tw }));
-        trContext = trContext.concat(added).slice(-6);
+      const sameRev = ctxRevAtStart === trContextRev;
+      const taggedLines = (res.lines || []).map(l => ({
+        ...l,
+        provider_sig: sameRev ? provSig : ""
+      }));
+      renderTrLines(taggedLines);
+      if (sameRev) {
+        trLastLinesProviderSig = provSig;
+        if (keepCtx) {
+          const added = taggedLines
+            .filter(l => l.ja && l.zh_tw && l.ok !== false && !l.truncated)
+            .map(l => ({ ja: l.ja, zh_tw: l.zh_tw }));
+          const prev = trContextStore.get(provSig) || [];
+          _setActiveTrContext(provSig, prev.concat(added).slice(-6));
+        }
+      } else {
+        trLastLinesProviderSig = "";
       }
       const gpuInfo = (res.vram_status || []).map(m => m.gpu_pct + "% GPU").join(", ");
-      const parts = [res.mode === "quality" ? "GalTransl-4B" : "Sakura-1.5B", Math.round(res.elapsed_ms) + " ms"];
+      const label = res.provider_name || res.model || (res.mode === "quality" ? "GalTransl-4B" : "Sakura-1.5B");
+      const parts = [label, Math.round(res.elapsed_ms) + " ms"];
+      if (res.used_fallback_provider) parts.push("已自動回退本機");
       if (res.degraded_cpu) parts.push("CPU 降級");
-      else if (gpuInfo) parts.push(gpuInfo);
+      else if (gpuInfo && res.provider_kind === "ollama") parts.push(gpuInfo);
       if (res.failed_lines) parts.push(res.failed_lines + " 句失敗");
       if (res.truncated) parts.push("部分截斷");
       write("trStats", parts.join(" · "));
     } catch (err) {
+      if (err.status === 409 && /其他分頁變更/.test(err.message || "")) {
+        trContextStore.clear();
+        _clearTrLineSigs();
+        trContextRev++;
+        kernel.retry();
+      }
       showTrError(err.message);
       write("trStats", "翻譯失敗");
     } finally {
@@ -712,7 +839,7 @@
     running: "處理中",
     cancelling: "取消清理中",
     completed: "已完成",
-    completed_with_errors: "完成（部分句失敗）",
+    completed_with_errors: "完成（部分句失敗／截斷）",
     cancelled: "已取消",
     failed: "失敗"
   };
@@ -1314,6 +1441,309 @@
       }
     };
   }
+  // --- Order A: 雲端／模型引擎設定（A1 金鑰端點綁定 + A3 隱私提示與清理） ---
+  let provState = { live_profile: "local_sakura", quality_profile: "local_galtransl", profiles: [] };
+  let provEditingId = null;
+
+  function _normUrlForCompare(raw) {
+    const cleaned = (raw || "").trim();
+    if (!cleaned) return "";
+    try {
+      const u = new URL(cleaned);
+      const scheme = u.protocol.toLowerCase();
+      const host = u.hostname.toLowerCase();
+      const hostFmt = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+      const defaultPort = scheme === "https:" ? "443" : (scheme === "http:" ? "80" : "");
+      const port = u.port && u.port !== defaultPort ? `:${u.port}` : "";
+      const path = (u.pathname || "").replace(/\/+$/, "");
+      // RFC 9110: preserve pathname case to match backend normalize_base_url().
+      return `${scheme}//${hostFmt}${port}${path}`;
+    } catch {
+      return cleaned.replace(/\/+$/, "");
+    }
+  }
+
+  function _profileEndpointSig(kind, url) {
+    return `${kind || "openai_compat"}:${_normUrlForCompare(url)}`;
+  }
+
+  function _hasValidPendingKey(p, kind, url) {
+    return !!(p && p._pending_api_key && p._pending_key_sig === _profileEndpointSig(kind, url));
+  }
+
+  function _clearPendingKeyOnProfile(p) {
+    if (p) {
+      delete p._pending_api_key;
+      delete p._pending_key_sig;
+    }
+    if ($("provApiKey")) $("provApiKey").value = "";
+  }
+
+  function _updateProvPrivacyWarn() {
+    const warn = $("provPrivacyWarn");
+    if (!warn) return;
+    const liveP = provState.profiles.find(x => x.id === $("provLiveSelect")?.value);
+    const qualP = provState.profiles.find(x => x.id === $("provQualitySelect")?.value);
+    const editingRemote = $("provKind")?.value === "openai_compat";
+    const anyRemote = editingRemote || liveP?.kind === "openai_compat" || qualP?.kind === "openai_compat";
+    warn.hidden = !anyRemote;
+  }
+
+  function _refreshProvKeyStatus(p) {
+    if (!p) return;
+    const curKind = $("provKind").value;
+    const curUrl = _normUrlForCompare($("provUrl").value);
+    const endpointChanged = (curKind !== p._orig_kind) || (curUrl !== p._orig_base_url);
+    const hasPending = _hasValidPendingKey(p, curKind, $("provUrl").value);
+    if ($("provClearKey").checked || p._clear_key) {
+      $("provKeyStatus").textContent = "將於儲存後清除（測試不帶金鑰）";
+    } else if ($("provApiKey").value.trim() || hasPending) {
+      $("provKeyStatus").textContent = "已輸入新金鑰（待儲存）";
+    } else if (endpointChanged && p.has_api_key) {
+      $("provKeyStatus").textContent = "端點已變更，禁止沿用舊金鑰，請重新輸入";
+    } else if (p.has_api_key) {
+      $("provKeyStatus").textContent = "已設定 " + (p.api_key_hint || "****");
+    } else {
+      $("provKeyStatus").textContent = "未設定";
+    }
+    _updateProvPrivacyWarn();
+  }
+
+  function _clearProviderDialogSecrets() {
+    if ($("provApiKey")) $("provApiKey").value = "";
+    if ($("provClearKey")) $("provClearKey").checked = false;
+    for (const p of provState.profiles) {
+      delete p._pending_api_key;
+      delete p._pending_key_sig;
+      delete p._clear_key;
+    }
+  }
+
+  function _commitCurrentProfileEdits() {
+    if (!provEditingId) return;
+    const p = provState.profiles.find(x => x.id === provEditingId);
+    if (!p) return;
+    p.name = $("provName").value.trim() || p.id;
+    p.kind = $("provKind").value;
+    p.base_url = $("provUrl").value.trim();
+    p.model = $("provModel").value.trim();
+    p.prompt_style = $("provPromptStyle").value;
+    p.timeout_sec = Number($("provTimeout").value) || 45;
+    p.live_timeout_sec = Number($("provLiveTimeout").value) || 4;
+    p.fallback_to_local = $("provFallback").checked;
+    const curSig = _profileEndpointSig(p.kind, p.base_url);
+    const newKey = $("provApiKey").value.trim();
+    if (newKey) {
+      p._pending_api_key = newKey;
+      p._pending_key_sig = curSig;
+      p._clear_key = false;
+    } else if ($("provClearKey").checked) {
+      delete p._pending_api_key;
+      delete p._pending_key_sig;
+      p._clear_key = true;
+    } else {
+      delete p._pending_api_key;
+      delete p._pending_key_sig;
+      p._clear_key = false;
+    }
+  }
+
+  function _renderProviderForm(id) {
+    provEditingId = id;
+    const p = provState.profiles.find(x => x.id === id) || provState.profiles[0];
+    if (!p) return;
+    provEditingId = p.id;
+    $("provEditSelect").value = p.id;
+    $("provName").value = p.name || "";
+    $("provKind").value = p.kind || "openai_compat";
+    $("provUrl").value = p.base_url || "";
+    $("provModel").value = p.model || "";
+    $("provPromptStyle").value = p.prompt_style || "sakura";
+    $("provTimeout").value = String(p.timeout_sec ?? 45);
+    $("provLiveTimeout").value = String(p.live_timeout_sec ?? 4);
+    $("provFallback").checked = p.fallback_to_local !== false;
+    $("provApiKey").value = _hasValidPendingKey(p, p.kind, p.base_url) ? p._pending_api_key : "";
+    $("provClearKey").checked = !!p._clear_key;
+    _refreshProvKeyStatus(p);
+    $("provTestResult").hidden = true;
+  }
+
+  function _renderProviderSelects() {
+    const opts = provState.profiles.map(p => new Option(p.name || p.id, p.id));
+    $("provLiveSelect").replaceChildren(...opts.map(o => o.cloneNode(true)));
+    $("provQualitySelect").replaceChildren(...opts.map(o => o.cloneNode(true)));
+    $("provEditSelect").replaceChildren(...opts.map(o => o.cloneNode(true)));
+    $("provLiveSelect").value = provState.live_profile;
+    $("provQualitySelect").value = provState.quality_profile;
+  }
+
+  function _onEndpointFieldEdited() {
+    const p = provState.profiles.find(x => x.id === provEditingId);
+    if (p) {
+      const curSig = _profileEndpointSig($("provKind").value, $("provUrl").value);
+      if (p._pending_key_sig !== curSig) {
+        _clearPendingKeyOnProfile(p);
+      }
+    }
+    _refreshProvKeyStatus(p);
+  }
+
+  if ($("providerDialog")) {
+    $("providerDialog").addEventListener("close", _clearProviderDialogSecrets);
+  }
+  if ($("provUrl")) {
+    $("provUrl").addEventListener("input", _onEndpointFieldEdited);
+  }
+  if ($("provKind")) {
+    $("provKind").addEventListener("change", _onEndpointFieldEdited);
+  }
+  if ($("provApiKey")) {
+    $("provApiKey").addEventListener("input", () => {
+      const p = provState.profiles.find(x => x.id === provEditingId);
+      const val = $("provApiKey").value.trim();
+      if (p) {
+        if (val) {
+          p._pending_api_key = val;
+          p._pending_key_sig = _profileEndpointSig($("provKind").value, $("provUrl").value);
+          p._clear_key = false;
+          $("provClearKey").checked = false;
+        } else {
+          delete p._pending_api_key;
+          delete p._pending_key_sig;
+        }
+      }
+      _refreshProvKeyStatus(p);
+    });
+  }
+  if ($("provClearKey")) {
+    $("provClearKey").addEventListener("change", () => {
+      const p = provState.profiles.find(x => x.id === provEditingId);
+      if (p) {
+        p._clear_key = !!$("provClearKey").checked;
+        if (p._clear_key) _clearPendingKeyOnProfile(p);
+      }
+      _refreshProvKeyStatus(p);
+    });
+  }
+  if ($("provLiveSelect")) $("provLiveSelect").addEventListener("change", _updateProvPrivacyWarn);
+  if ($("provQualitySelect")) $("provQualitySelect").addEventListener("change", _updateProvPrivacyWarn);
+
+  if ($("openProviders")) {
+    $("openProviders").onclick = async () => {
+      if (file) return toast("離線預覽無法讀寫引擎設定");
+      try {
+        const data = await kernel.getProviders();
+        provState = {
+          live_profile: data.live_profile || "local_sakura",
+          quality_profile: data.quality_profile || "local_galtransl",
+          profiles: (data.profiles || []).map(p => ({
+            ...p,
+            _orig_kind: p.kind || "openai_compat",
+            _orig_base_url: _normUrlForCompare(p.base_url)
+          }))
+        };
+        _renderProviderSelects();
+        _renderProviderForm(provState.quality_profile || provState.profiles[0]?.id);
+        $("providerDialog").showModal();
+      } catch (err) {
+        toast("讀取引擎設定失敗：" + err.message);
+      }
+    };
+  }
+  if ($("provEditSelect")) {
+    $("provEditSelect").onchange = () => {
+      _commitCurrentProfileEdits();
+      _renderProviderForm($("provEditSelect").value);
+    };
+  }
+  if ($("provCancel")) {
+    $("provCancel").onclick = () => $("providerDialog").close();
+  }
+  if ($("provTest")) {
+    $("provTest").onclick = async () => {
+      _commitCurrentProfileEdits();
+      const p = provState.profiles.find(x => x.id === provEditingId);
+      if (!p) return;
+      const box = $("provTestResult");
+      box.className = "prov-test";
+      box.textContent = "測試連線中…";
+      box.hidden = false;
+      const hasPending = _hasValidPendingKey(p, p.kind, p.base_url);
+      const keyMode = p._clear_key ? "clear" : (hasPending ? "override" : "stored");
+      try {
+        const res = await kernel.testProvider({
+          profile: {
+            id: p.id,
+            name: p.name,
+            kind: p.kind,
+            base_url: p.base_url,
+            model: p.model,
+            prompt_style: p.prompt_style,
+            timeout_sec: p.timeout_sec,
+            live_timeout_sec: p.live_timeout_sec,
+            num_ctx: p.num_ctx || 4096,
+            fallback_to_local: p.fallback_to_local
+          },
+          key_mode: keyMode,
+          api_key: keyMode === "override" ? p._pending_api_key : undefined
+        });
+        if (res.ok) {
+          box.className = "prov-test ok";
+          const ttft = res.ttft_ms != null ? ` / TTFT ${res.ttft_ms} ms` : "";
+          box.textContent = `連線成功（${res.latency_ms} ms${ttft}）｜試譯：こんにちは。 → ${res.sample_output}`;
+        } else {
+          box.className = "prov-test err";
+          box.textContent = "連線失敗：" + (res.error || "未知錯誤");
+        }
+      } catch (err) {
+        box.className = "prov-test err";
+        box.textContent = "測試失敗：" + err.message;
+      }
+    };
+  }
+  if ($("provSave")) {
+    $("provSave").onclick = async () => {
+      _commitCurrentProfileEdits();
+      const apiKeys = {};
+      const clearKeys = [];
+      const cleanProfiles = provState.profiles.map(p => {
+        if (_hasValidPendingKey(p, p.kind, p.base_url)) apiKeys[p.id] = p._pending_api_key;
+        if (p._clear_key) clearKeys.push(p.id);
+        return {
+          id: p.id,
+          name: p.name,
+          kind: p.kind,
+          base_url: p.base_url,
+          model: p.model,
+          prompt_style: p.prompt_style,
+          timeout_sec: p.timeout_sec,
+          live_timeout_sec: p.live_timeout_sec,
+          num_ctx: p.num_ctx || 4096,
+          fallback_to_local: p.fallback_to_local !== false,
+          builtin: !!p.builtin
+        };
+      });
+      try {
+        await kernel.saveProviders({
+          live_profile: $("provLiveSelect").value,
+          quality_profile: $("provQualitySelect").value,
+          profiles: cleanProfiles,
+          api_keys: apiKeys,
+          clear_api_keys: clearKeys
+        });
+        // A3 privacy isolation: reset partitioned contexts and retranslate source upon provider update.
+        trContextStore.clear();
+        _clearTrLineSigs();
+        trContextRev++;
+        $("providerDialog").close();
+        toast("已儲存引擎設定（已隔離舊有翻譯上文）");
+        kernel.retry();
+      } catch (err) {
+        toast("儲存引擎設定失敗：" + err.message);
+      }
+    };
+  }
+
   $("retry").onclick = () => {
     if (file) return window.open("http://127.0.0.1:18765/control/", "_blank", "noopener");
     failure = "";

@@ -8,6 +8,7 @@ import logging
 import sys
 import threading
 import time
+import uuid
 import webbrowser
 
 import httpx
@@ -75,7 +76,11 @@ def _release_mutex(handle: int | None) -> None:
         logger.debug("Mutex release warning: %r", exc)
 
 
-def _probe_private_translator(base_url: str, timeout_sec: float = 1.5) -> bool:
+def _probe_private_translator(
+    base_url: str,
+    timeout_sec: float = 1.5,
+    expected_instance_id: str | None = None,
+) -> bool:
     try:
         with httpx.Client(timeout=timeout_sec) as client:
             resp = client.get(f"{base_url}/health")
@@ -84,18 +89,30 @@ def _probe_private_translator(base_url: str, timeout_sec: float = 1.5) -> bool:
             data = resp.json()
             if not isinstance(data, dict) or data.get("status") != "ok":
                 return False
-            app_id = data.get("app_id")
-            if app_id is not None and app_id != "PrivateTranslator":
+            if data.get("app_id") != "PrivateTranslator":
+                return False
+            if expected_instance_id is not None and data.get("instance_id") != expected_instance_id:
                 return False
             return True
     except Exception:
         return False
 
 
-def _wait_for_health(base_url: str, timeout_sec: float = 15.0) -> bool:
+def _wait_for_health(
+    base_url: str,
+    timeout_sec: float = 15.0,
+    expected_instance_id: str | None = None,
+    server_thread: threading.Thread | None = None,
+) -> bool:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
-        if _probe_private_translator(base_url, timeout_sec=1.5):
+        if server_thread is not None and not server_thread.is_alive():
+            return False
+        if _probe_private_translator(
+            base_url,
+            timeout_sec=1.5,
+            expected_instance_id=expected_instance_id,
+        ):
             return True
         time.sleep(0.15)
     return False
@@ -260,9 +277,11 @@ def main(argv: list[str] | None = None) -> int:
 
     server: uvicorn.Server | None = None
     server_thread: threading.Thread | None = None
+    expected_instance_id = uuid.uuid4().hex[:12]
     rc = 0
     try:
         fastapi_app.state.shutting_down = False
+        fastapi_app.state.expected_instance_id = expected_instance_id
         uvi_config = uvicorn.Config(
             fastapi_app,
             host=host,
@@ -280,7 +299,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         server_thread.start()
 
-        if not _wait_for_health(base_url, timeout_sec=15.0):
+        if not _wait_for_health(
+            base_url,
+            timeout_sec=15.0,
+            expected_instance_id=expected_instance_id,
+            server_thread=server_thread,
+        ):
             logger.error("Local API server did not become healthy at %s", base_url)
             server.should_exit = True
             server_thread.join(timeout=5.0)
@@ -303,11 +327,17 @@ def main(argv: list[str] | None = None) -> int:
         fastapi_app.state.shutting_down = True
         if server is not None:
             server.should_exit = True
+        server_stopped = True
         if server_thread is not None and server_thread.is_alive():
-            server_thread.join(timeout=15.0)
+            server_thread.join(timeout=30.0)
             if server_thread.is_alive():
-                logger.warning("Uvicorn thread still stopping after timeout")
-        _release_mutex(mutex_handle)
+                server_stopped = False
+                logger.error(
+                    "Uvicorn thread still alive after 30s; retaining single-instance mutex until process exit"
+                )
+                rc = rc or 1
+        if server_stopped:
+            _release_mutex(mutex_handle)
     return rc
 
 

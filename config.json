@@ -52,7 +52,63 @@
     "quality_timeout_sec": 45.0,
     "timeout_sec": 15.0,
     "opencc_config": "s2twp",
-    "keep_alive": "10m"
+    "keep_alive": "10m",
+    "live_profile": "local_sakura",
+    "quality_profile": "local_galtransl",
+    "profiles": [
+      {
+        "id": "local_sakura",
+        "name": "本機 Sakura-1.5B（即時／快速）",
+        "kind": "ollama",
+        "base_url": "http://127.0.0.1:11434",
+        "model": "sakura-1.5b:latest",
+        "prompt_style": "sakura",
+        "timeout_sec": 15.0,
+        "live_timeout_sec": 2.5,
+        "num_ctx": 2048,
+        "fallback_to_local": false,
+        "builtin": true
+      },
+      {
+        "id": "local_galtransl",
+        "name": "本機 GalTransl-4B（精翻）",
+        "kind": "ollama",
+        "base_url": "http://127.0.0.1:11434",
+        "model": "hf.co/SakuraLLM/GalTransl-v4-4B-2601:Q5_K_S",
+        "prompt_style": "galtransl",
+        "timeout_sec": 45.0,
+        "live_timeout_sec": 15.0,
+        "num_ctx": 4096,
+        "fallback_to_local": false,
+        "builtin": true
+      },
+      {
+        "id": "custom_remote",
+        "name": "自訂遠端 API（OpenAI-compatible）",
+        "kind": "openai_compat",
+        "base_url": "",
+        "model": "sakura-14b",
+        "prompt_style": "general",
+        "timeout_sec": 60.0,
+        "live_timeout_sec": 5.0,
+        "num_ctx": 4096,
+        "fallback_to_local": true,
+        "builtin": true
+      },
+      {
+        "id": "modal_remote",
+        "name": "Modal Serverless GPU（$30/月）",
+        "kind": "openai_compat",
+        "base_url": "",
+        "model": "sakura-14b",
+        "prompt_style": "sakura",
+        "timeout_sec": 90.0,
+        "live_timeout_sec": 6.0,
+        "num_ctx": 4096,
+        "fallback_to_local": true,
+        "builtin": true
+      }
+    ]
   },
   "overlay": {
     "font_size": 24,

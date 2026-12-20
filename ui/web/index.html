@@ -176,6 +176,16 @@ dd { margin:0; text-align:right }
 .tr-line-bar button { min-height:26px; font-size:12px; padding:0 8px }
 .tr-warn { font-size:12px; color:#b45309 }
 #glossaryDialog { width:min(560px,94%) }
+#providerDialog { width:min(620px,94%) }
+.prov-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:12px }
+.prov-field { display:flex; flex-direction:column; gap:4px; font-size:13px }
+.prov-field.full { grid-column:1 / -1 }
+.prov-field input,.prov-field select { height:36px; border:1px solid #dce0e4; border-radius:7px; padding:0 10px; background:white; font:inherit }
+.prov-section { border-top:1px solid var(--line); margin-top:14px; padding-top:12px }
+.prov-test { margin-top:10px; padding:8px 12px; border-radius:8px; font-size:13px; background:#f8f9fa; border:1px solid var(--line); overflow-wrap:anywhere }
+.prov-test.ok { background:#ecfdf5; border-color:#a7f3d0; color:#065f46 }
+.prov-test.err { background:#fef2f2; border-color:#fecaca; color:#991b1b }
+@media(max-width:600px) { .prov-grid { grid-template-columns:1fr } }
 .gloss-add { display:grid; grid-template-columns:1fr 1fr auto; gap:8px; margin-top:14px }
 .gloss-add input { height:36px; border:1px solid #dce0e4; border-radius:7px; padding:0 10px }
 .gloss-list { margin-top:14px; max-height:320px; overflow:auto; border:1px solid var(--line); border-radius:9px }
@@ -298,6 +308,7 @@ dd { margin:0; text-align:right }
     <div class="row">
       <button id="connection" class="dot" title="查看系統診斷" aria-haspopup="dialog"><span id="connectionText">尚未連線</span></button>
       <button id="showOverlayBtn" class="outline" type="button" title="顯示桌面字幕浮窗">顯示浮窗</button>
+      <button id="openProviders" class="outline" type="button" aria-haspopup="dialog">雲端／模型</button>
       <button id="openGlossary" class="outline" aria-haspopup="dialog">術語表</button>
       <button id="help" class="outline" aria-label="使用說明" aria-haspopup="dialog">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M9.3 9a2.8 2.8 0 1 1 4.4 2.4c-1 .7-1.7 1-1.7 2.2M12 17h.01"/></svg>
@@ -345,8 +356,8 @@ dd { margin:0; text-align:right }
       <div class="row spread" id="liveEngineRow">
         辨識引擎
         <select id="liveEngine" class="outline" aria-label="即時辨識引擎" style="max-width:210px">
-          <option value="sensevoice">SenseVoice（內建備援）</option>
-          <option value="nemotron">Nemotron 3.5 串流</option>
+          <option value="sensevoice">SenseVoice（預設）</option>
+          <option value="nemotron">Nemotron 3.5 串流（實驗性）</option>
         </select>
       </div>
       <label class="row spread">顯示原文<input id="showOriginal" type="checkbox" role="switch" checked></label>
@@ -531,6 +542,69 @@ dd { margin:0; text-align:right }
     </div>
   </section>
 </main>
+<dialog id="providerDialog" aria-labelledby="providerTitle">
+  <h2 id="providerTitle">雲端／模型引擎設定</h2>
+  <p style="margin-top:6px;font-size:13px">支援本機 Ollama 與任何 OpenAI-compatible HTTPS 端點（Modal Serverless GPU、自訂商業／私有 API）。Google Colab 300 Units 建議使用 <code>cloud/colab_batch_translate.ipynb</code> 進行 Google Drive 互動式批次精翻。API Key 與端點綁定並保存於本機 <code>secrets.local.json</code>，不會寫入 <code>config.json</code>。</p>
+  <div id="provPrivacyWarn" class="tr-hint" style="margin-top:10px" hidden>⚠ 隱私提醒：遠端引擎會將待譯原文、當次上文與命中的術語傳送至外部 HTTPS 端點。切換至遠端時系統將自動隔離並清空本機上文。</div>
+  <div class="prov-grid">
+    <label class="prov-field">即時字幕／快速模式引擎
+      <select id="provLiveSelect"></select>
+    </label>
+    <label class="prov-field">文字精翻／檔案翻譯引擎
+      <select id="provQualitySelect"></select>
+    </label>
+  </div>
+  <div class="prov-section">
+    <div class="row spread" style="gap:10px">
+      <label class="prov-field" style="flex:1">編輯設定檔（Profile）
+        <select id="provEditSelect"></select>
+      </label>
+    </div>
+    <div class="prov-grid">
+      <label class="prov-field">顯示名稱
+        <input id="provName" type="text" placeholder="例：Google Colab L4">
+      </label>
+      <label class="prov-field">引擎類型
+        <select id="provKind">
+          <option value="ollama">本機 Ollama</option>
+          <option value="openai_compat">遠端 OpenAI-compatible（Modal／HTTPS API）</option>
+        </select>
+      </label>
+      <label class="prov-field full">端點網址（Base URL）
+        <input id="provUrl" type="url" placeholder="https://your-endpoint.example.com/v1（Modal 部署後貼上）">
+      </label>
+      <label class="prov-field">模型名稱（Model）
+        <input id="provModel" type="text" placeholder="例：sakura-14b 或 sakura-1.5b:latest">
+      </label>
+      <label class="prov-field">提示詞風格
+        <select id="provPromptStyle">
+          <option value="sakura">Sakura 日文（輕小說／即時）</option>
+          <option value="galtransl">GalTransl 日文（視覺小說精翻）</option>
+          <option value="general">通用多語（英／韓／日／歐語）</option>
+        </select>
+      </label>
+      <label class="prov-field">批次／精翻逾時（秒）
+        <input id="provTimeout" type="number" min="2" max="300" step="1">
+      </label>
+      <label class="prov-field">即時逾時（秒）
+        <input id="provLiveTimeout" type="number" min="0.5" max="60" step="0.5">
+      </label>
+      <label class="prov-field full">API Key / Bearer Token（<span id="provKeyStatus">未設定</span>）
+        <input id="provApiKey" type="password" autocomplete="off" placeholder="輸入新金鑰以覆寫（留空則保留原金鑰）">
+      </label>
+      <label class="tr-toggle"><input id="provClearKey" type="checkbox">清除此設定檔金鑰</label>
+      <label class="tr-toggle"><input id="provFallback" type="checkbox" checked>遠端連線中斷或逾時時自動回退本機模型（驗證錯誤不回退）</label>
+    </div>
+    <div id="provTestResult" class="prov-test" hidden></div>
+  </div>
+  <form method="dialog" class="row spread">
+    <button class="outline" type="button" id="provTest">測試連線</button>
+    <div class="row">
+      <button class="outline" type="button" id="provCancel">取消</button>
+      <button class="primary" type="button" id="provSave">儲存設定</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="glossaryDialog" aria-labelledby="glossaryTitle">
   <h2 id="glossaryTitle">術語表（glossary.json）</h2>
   <p style="margin-top:8px;font-size:13px">儲存後立即生效；譯名會優先受保護再進行 OpenCC 台灣繁中轉換。</p>

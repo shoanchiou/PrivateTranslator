@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core import load_config, save_config
+from core import load_config, update_config
 
 THEMES: dict[str, dict[str, str]] = {
     "yellow_white": {
@@ -333,6 +333,7 @@ class SubtitleOverlay(QWidget):
 
         self._entries: list[dict] = []
         self._max_entries = 8
+        self._active_session_id: int | None = None
         self._running = False
         self._starting = False
         self._busy = False
@@ -554,12 +555,18 @@ class SubtitleOverlay(QWidget):
         state = data.get("state")
         if state not in ("draft", "streaming", "final"):
             return
-        sess = data.get("session_id", 0)
-        cid = data.get("id")
+        sess = int(data.get("session_id") or 0)
+        cid = int(data.get("id") or 0)
         rev = int(data.get("revision") or 0)
 
+        if self._active_session_id is not None and sess < self._active_session_id:
+            return
+        if self._active_session_id is not None and sess > self._active_session_id:
+            self._entries.clear()
+        self._active_session_id = sess
+
         for idx, existing in enumerate(self._entries):
-            if existing.get("session_id", 0) == sess and existing.get("id") == cid:
+            if int(existing.get("session_id") or 0) == sess and int(existing.get("id") or 0) == cid:
                 ex_state = existing.get("state")
                 ex_rev = int(existing.get("revision") or 0)
                 if ex_state == "final" and state != "final":
@@ -573,7 +580,19 @@ class SubtitleOverlay(QWidget):
                 self._entries[idx] = merged
                 return
 
-        self._entries.append(dict(data))
+        if len(self._entries) >= self._max_entries and cid < int(self._entries[0].get("id") or 0):
+            # Already outside visible window; do not resurface an old final as the newest caption.
+            return
+
+        inserted = False
+        new_entry = dict(data)
+        for idx, existing in enumerate(self._entries):
+            if int(existing.get("id") or 0) > cid:
+                self._entries.insert(idx, new_entry)
+                inserted = True
+                break
+        if not inserted:
+            self._entries.append(new_entry)
         if len(self._entries) > self._max_entries:
             self._entries = self._entries[-self._max_entries :]
 
@@ -594,10 +613,12 @@ class SubtitleOverlay(QWidget):
         self._starting = starting
         self._level_bar.set_level(float(st.get("level", 0.0)))
 
-        if running and not was_running and self._entries:
-            self._entries.clear()
-            self._canvas.set_placeholder("聆聽中…")
-            self._canvas.set_entries(self._entries)
+        if running and not was_running:
+            self._active_session_id = None
+            if self._entries:
+                self._entries.clear()
+                self._canvas.set_placeholder("聆聽中…")
+                self._canvas.set_entries(self._entries)
 
         if not self._busy:
             if starting:
@@ -808,20 +829,25 @@ class SubtitleOverlay(QWidget):
 
     def _save_geometry_and_prefs(self) -> None:
         try:
-            cfg = load_config()
-            ov = cfg.setdefault("overlay", {})
             pos = self.pos()
-            ov["x"] = int(pos.x())
-            ov["y"] = int(pos.y())
-            ov["width"] = int(self.width())
-            ov["height"] = int(self.height())
-            ov["font_size"] = int(self._font_size)
-            ov["opacity"] = round(float(self._opacity), 2)
-            ov["show_original"] = bool(self._show_original)
-            ov["theme"] = self._theme
-            ov["auto_hide_toolbar"] = bool(self._auto_hide_toolbar)
-            ov["pinned_toolbar"] = bool(self._pinned_toolbar)
-            save_config(cfg)
+            snap = {
+                "x": int(pos.x()),
+                "y": int(pos.y()),
+                "width": int(self.width()),
+                "height": int(self.height()),
+                "font_size": int(self._font_size),
+                "opacity": round(float(self._opacity), 2),
+                "show_original": bool(self._show_original),
+                "theme": self._theme,
+                "auto_hide_toolbar": bool(self._auto_hide_toolbar),
+                "pinned_toolbar": bool(self._pinned_toolbar),
+            }
+
+            def _apply_overlay(cfg: dict) -> None:
+                ov = cfg.setdefault("overlay", {})
+                ov.update(snap)
+
+            update_config(_apply_overlay)
         except Exception:
             pass
 

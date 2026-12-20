@@ -117,6 +117,8 @@ class JobRecord:
     _items: list[dict[str, Any]] = field(default_factory=list, repr=False)
     _file_map: dict[str, tuple[Path, str]] = field(default_factory=dict, repr=False)
     _cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _cancel_async_event: asyncio.Event | None = field(default=None, repr=False)
+    _loop: asyncio.AbstractEventLoop | None = field(default=None, repr=False)
 
     def to_summary(self) -> dict[str, Any]:
         elapsed_ms = 0.0
@@ -234,13 +236,24 @@ class JobManager:
             "items": chunk,
         }
 
+    @staticmethod
+    def _signal_cancel(rec: JobRecord) -> None:
+        rec._cancel_event.set()
+        loop = rec._loop
+        evt = rec._cancel_async_event
+        if loop is not None and evt is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(evt.set)
+            except RuntimeError:
+                pass
+
     def cancel_job(self, job_id: str) -> dict[str, Any] | None:
         rec = self._jobs.get(job_id)
         if rec is None:
             return None
         if rec.status in TERMINAL_STATUSES:
             return rec.to_dict()
-        rec._cancel_event.set()
+        self._signal_cancel(rec)
         rec.status = "cancelling"
         # Do NOT release the translator session token here; _run_job finally releases after full cleanup.
         return rec.to_dict()
@@ -357,18 +370,41 @@ class JobManager:
             self._active_job_id = job_id
             self._trim_history()
 
+            loop = asyncio.get_running_loop()
+            cancel_evt = asyncio.Event()
+            job._loop = loop
+            job._cancel_async_event = cancel_evt
+
             fh = open(input_path, "wb")
             total = 0
             ait = stream_iter.__aiter__()
             while True:
-                if job._cancel_event.is_set():
+                if job._cancel_event.is_set() or cancel_evt.is_set():
                     raise asyncio.CancelledError("上傳已取消")
+                next_task = asyncio.create_task(ait.__anext__())
+                cancel_task = asyncio.create_task(cancel_evt.wait())
+                done, pending = await asyncio.wait(
+                    {next_task, cancel_task},
+                    timeout=UPLOAD_CHUNK_TIMEOUT_SEC,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for pt in pending:
+                    pt.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if cancel_task in done or job._cancel_event.is_set():
+                    if next_task in done:
+                        try:
+                            next_task.result()
+                        except (StopAsyncIteration, asyncio.CancelledError, Exception):
+                            pass
+                    raise asyncio.CancelledError("上傳已取消")
+                if not done:
+                    raise ValueError("上傳閒置逾時，請重新上傳")
                 try:
-                    chunk = await asyncio.wait_for(ait.__anext__(), timeout=UPLOAD_CHUNK_TIMEOUT_SEC)
+                    chunk = next_task.result()
                 except StopAsyncIteration:
                     break
-                except TimeoutError as exc:
-                    raise ValueError("上傳閒置逾時，請重新上傳") from exc
                 if not chunk:
                     continue
                 total += len(chunk)
@@ -524,6 +560,11 @@ class JobManager:
             history: deque[tuple[str, str]] = deque(maxlen=max(0, turns))
 
             await self.translator.prepare_mode(job.mode)
+            active_prof = self.translator.get_profile_for_mode(job.mode)
+            if job.kind == "media":
+                job_source_lang = str(self.cfg.get("asr", {}).get("language", "ja")).strip().lower() or "ja"
+            else:
+                job_source_lang = "auto" if active_prof.prompt_style == "general" else "ja"
 
             for idx, cue in enumerate(doc.cues, start=1):
                 if job._cancel_event.is_set():
@@ -547,6 +588,7 @@ class JobManager:
                         history=history,
                         glossary_snapshot=glossary_snapshot,
                         use_glossary=job.use_glossary,
+                        source_lang=job_source_lang,
                     )
                     if res.truncated:
                         cue_truncated = True
@@ -562,6 +604,8 @@ class JobManager:
                 cue.truncated = cue_truncated
                 if cue_truncated:
                     job.truncated_cues += 1
+                    if not cue_errors:
+                        cue_errors.append("譯文遭長度截斷")
                 if cue_errors:
                     cue.error = "; ".join(cue_errors)[:200]
                     job.failed_cues += 1
@@ -631,7 +675,11 @@ class JobManager:
             job._items = all_items
             job.preview = all_items[:PREVIEW_LIMIT]
             job.progress = 1.0
-            job.status = "completed_with_errors" if job.failed_cues > 0 else "completed"
+            job.status = (
+                "completed_with_errors"
+                if (job.failed_cues > 0 or job.truncated_cues > 0)
+                else "completed"
+            )
             logger.info(
                 "Job %s %s (%d cues, %d failed, %d truncated)",
                 job.id,
@@ -673,12 +721,12 @@ class JobManager:
         if job_id is not None:
             rec = self._jobs.get(job_id)
             if rec is not None:
-                rec._cancel_event.set()
+                self._signal_cancel(rec)
                 if rec.status in ACTIVE_STATUSES:
                     rec.status = "cancelling"
         if task is not None and not task.done():
             try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=10.0)
+                await asyncio.wait_for(asyncio.shield(task), timeout=15.0)
             except TimeoutError:
                 task.cancel()
                 try:
@@ -687,4 +735,10 @@ class JobManager:
                     pass
             except (asyncio.CancelledError, Exception):
                 pass
-        self._media_executor.shutdown(wait=False, cancel_futures=True)
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(self._media_executor.shutdown, wait=True, cancel_futures=True),
+                timeout=10.0,
+            )
+        except TimeoutError:
+            logger.warning("Job media executor did not exit within 10s during shutdown")

@@ -58,9 +58,11 @@ class LoopbackCapture:
         self,
         on_frame: Callable[..., None],
         on_error: Callable[[str], None] | None = None,
+        on_fatal_error: Callable[[str], None] | None = None,
     ) -> None:
         self._on_frame = on_frame
         self._on_error = on_error
+        self._on_fatal_error = on_fatal_error
         try:
             params = inspect.signature(on_frame).parameters.values()
             self._on_frame_takes_wall = (
@@ -358,4 +360,11 @@ class LoopbackCapture:
         except Exception as exc:
             logger.exception("WASAPI pump loop crashed: %r", exc)
             self._started = False
-            self._report_error(f"Audio pump error: {exc}")
+            self._stop_evt.set()
+            msg = f"Audio pump error: {exc}"
+            self._report_error(msg)
+            if self._on_fatal_error is not None:
+                try:
+                    self._on_fatal_error(msg)
+                except Exception:
+                    pass

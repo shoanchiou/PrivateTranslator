@@ -8,6 +8,7 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
   let socket = null;
   let wsTimer;
   let wsDelay = 1000;
+  let adminToken = "";
 
   function update(channel, state) {
     if (connection[channel] === state) return;
@@ -15,12 +16,12 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
     onConnection({ ...connection });
   }
 
-  async function requestJson(path, { method = "GET", body, timeoutMs } = {}) {
+  async function requestJson(path, { method = "GET", body, timeoutMs, extraHeaders } = {}) {
     const controller = new AbortController();
     pending.add(controller);
     const ms = timeoutMs ?? (method === "GET" ? 4000 : 120000);
     const timeout = setTimeout(() => controller.abort(), ms);
-    const headers = {};
+    const headers = { ...(extraHeaders || {}) };
     const init = { method, signal: controller.signal, cache: "no-store", mode: "same-origin", redirect: "error", headers };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -251,6 +252,19 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
     }
   }
 
+  async function fetchProviders() {
+    const data = await requestJson("/v1/providers", { method: "GET", timeoutMs: 6000 });
+    if (typeof data.admin_token === "string" && data.admin_token) {
+      adminToken = data.admin_token;
+    }
+    return data;
+  }
+
+  async function ensureAdminToken() {
+    if (!adminToken) await fetchProviders();
+    return adminToken;
+  }
+
   return {
     connect,
     disconnect,
@@ -259,6 +273,25 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
     stop: () => control("stop"),
     showOverlay: () => requestJson("/v1/overlay/show", { method: "POST", timeoutMs: 4000 }),
     setLiveEngine: engine => requestJson("/v1/live/engine", { method: "POST", body: { engine }, timeoutMs: 8000 }),
+    getProviders: fetchProviders,
+    saveProviders: async payload => {
+      const token = await ensureAdminToken();
+      return requestJson("/v1/providers", {
+        method: "PUT",
+        body: payload,
+        timeoutMs: 8000,
+        extraHeaders: token ? { "X-PT-Admin-Token": token } : undefined
+      });
+    },
+    testProvider: async payload => {
+      const token = await ensureAdminToken();
+      return requestJson("/v1/providers/test", {
+        method: "POST",
+        body: payload,
+        timeoutMs: 35000,
+        extraHeaders: token ? { "X-PT-Admin-Token": token } : undefined
+      });
+    },
     translate: payload => requestJson("/v1/translate", { method: "POST", body: payload, timeoutMs: 180000 }),
     getGlossary: () => requestJson("/v1/glossary", { method: "GET", timeoutMs: 6000 }),
     saveGlossary: glossary => requestJson("/v1/glossary", { method: "PUT", body: { glossary }, timeoutMs: 6000 }),

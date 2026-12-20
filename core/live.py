@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from core import save_config
+from core import update_config
 from core.asr import ASREngine
 from core.audio import LoopbackCapture
 from core.translator import Translator, TranslatorBusyError
@@ -49,12 +49,15 @@ def _nemotron_files_present(model_dir: str | Path | None) -> bool:
 
 
 class _SubscriberQueue:
-    """Bounded async broadcast queue that coalesces draft/streaming updates and protects final captions."""
+    """Bounded async broadcast queue that coalesces draft/streaming updates and tracks dropped finals."""
 
     def __init__(self, maxsize: int = 32) -> None:
         self._maxsize = max(4, int(maxsize))
         self._items: deque[dict] = deque()
         self._event = asyncio.Event()
+        self.dropped_finals: int = 0
+        self.dropped_non_finals: int = 0
+        self._last_drop_warn: float = 0.0
 
     def put_nowait(self, message: dict) -> None:
         state = message.get("state")
@@ -78,10 +81,24 @@ class _SubscriberQueue:
             for idx, existing in enumerate(self._items):
                 if existing.get("state") != "final":
                     del self._items[idx]
+                    self.dropped_non_finals += 1
                     dropped = True
                     break
-            if not dropped and self._items:
-                self._items.popleft()
+            if not dropped:
+                if state != "final":
+                    # Queue is full of final captions; drop incoming draft/streaming instead of evicting a final.
+                    self.dropped_non_finals += 1
+                    return
+                if self._items:
+                    self._items.popleft()
+                    self.dropped_finals += 1
+                    now = time.monotonic()
+                    if (now - self._last_drop_warn) >= 5.0:
+                        self._last_drop_warn = now
+                        logger.warning(
+                            "WS subscriber queue saturated; dropped oldest final caption (total=%d)",
+                            self.dropped_finals,
+                        )
 
         self._items.append(message)
         self._event.set()
@@ -148,7 +165,8 @@ class LivePipeline:
         self._nem_pre_roll: deque[np.ndarray] = deque(maxlen=max(1, int(vad_cfg.get("pre_pad_ms", 224)) // 32))
         self._nem_chunk_buf: list[np.ndarray] = []
         self._nem_has_streamed = False
-        self._nem_dirty = False
+        self._nem_seg_seq = 0
+        self._nem_dirty_seqs: set[int] = set()
 
         tr_cfg = cfg["translator"]
         self._history: deque[tuple[str, str]] = deque(
@@ -169,6 +187,7 @@ class LivePipeline:
         self._stale_capture: LoopbackCapture | None = None
         self._asr_task: asyncio.Task | None = None
         self._translate_task: asyncio.Task | None = None
+        self._fatal_task: asyncio.Task | None = None
         self._subscribers: set[_SubscriberQueue] = set()
 
         self._run_id = 0
@@ -181,6 +200,8 @@ class LivePipeline:
         self._last_asr_ms = 0.0
         self._last_translate_ms = 0.0
         self._last_translate_fallback = False
+        self._last_provider_id: str | None = None
+        self._last_used_fallback_provider = False
         self._error: str | None = None
 
         # 7-point rolling telemetry
@@ -215,7 +236,7 @@ class LivePipeline:
             self.cfg.setdefault("asr", {})["live_asr_engine"] = target
             self._streaming_asr = None
             try:
-                save_config(self.cfg)
+                update_config(lambda c: c.setdefault("asr", {}).__setitem__("live_asr_engine", target))
             except Exception as exc:
                 logger.warning("Failed to persist live_asr_engine: %r", exc)
             return self.get_status()
@@ -235,32 +256,47 @@ class LivePipeline:
         )
         return self._streaming_asr
 
+    def _mark_nem_seq_dirty(self, seq: int) -> None:
+        with self._stream_ops_lock:
+            self._nem_dirty_seqs.add(seq)
+            cutoff = self._nem_seg_seq - 16
+            if len(self._nem_dirty_seqs) > 32:
+                self._nem_dirty_seqs = {s for s in self._nem_dirty_seqs if s >= cutoff}
+
+    def _is_nem_seq_dirty(self, seq: int) -> bool:
+        with self._stream_ops_lock:
+            return seq in self._nem_dirty_seqs
+
     def _reset_nemotron_stream_state(self) -> None:
         with self._stream_ops_lock:
             self._stream_ops.clear()
+            self._nem_dirty_seqs.clear()
+            self._nem_seg_seq = 0
         self._nem_pre_roll.clear()
         self._nem_chunk_buf.clear()
         self._nem_has_streamed = False
-        self._nem_dirty = False
 
-    def _push_nemotron_chunk(self, chunk: np.ndarray) -> None:
+    def _push_nemotron_chunk(self, seq: int, chunk: np.ndarray) -> bool:
         with self._stream_ops_lock:
-            if len(self._stream_ops) >= self._stream_ops_max:
-                self._nem_dirty = True
-                return
-            self._stream_ops.append(("chunk", chunk))
+            if len(self._stream_ops) >= self._stream_ops_max or seq in self._nem_dirty_seqs:
+                self._nem_dirty_seqs.add(seq)
+                return False
+            self._stream_ops.append(("chunk", (seq, chunk)))
         self._wake_asr_worker()
+        return True
 
-    def _flush_nemotron_chunk_buf(self) -> None:
+    def _flush_nemotron_chunk_buf(self, seq: int) -> bool:
         if not self._nem_chunk_buf:
-            return
-        if self._nem_dirty:
+            return True
+        if self._is_nem_seq_dirty(seq):
             self._nem_chunk_buf.clear()
-            return
+            return False
         pcm = np.concatenate(self._nem_chunk_buf) if len(self._nem_chunk_buf) > 1 else self._nem_chunk_buf[0]
         self._nem_chunk_buf.clear()
-        self._nem_has_streamed = True
-        self._push_nemotron_chunk(np.ascontiguousarray(pcm, dtype=np.float32))
+        ok = self._push_nemotron_chunk(seq, np.ascontiguousarray(pcm, dtype=np.float32))
+        if ok:
+            self._nem_has_streamed = True
+        return ok
 
     def _pop_stream_op(self) -> tuple[str, object] | None:
         with self._stream_ops_lock:
@@ -319,9 +355,26 @@ class LivePipeline:
 
     def _enqueue_translation(self, item: _PendingTranslation) -> None:
         if len(self._translate_queue) >= self._translate_queue_maxsize:
-            self._translate_queue.popleft()
+            dropped = self._translate_queue.popleft()
             self._translate_dropped += 1
-            logger.warning("Translate queue full; dropped oldest pending draft")
+            logger.warning("Translate queue full; dropped oldest pending draft id=%d", dropped.caption_id)
+            self._broadcast(
+                {
+                    "id": dropped.caption_id,
+                    "session_id": dropped.session_id,
+                    "revision": dropped.revision + 1,
+                    "state": "final",
+                    "start_ms": dropped.start_ms,
+                    "end_ms": dropped.end_ms,
+                    "ja": dropped.ja,
+                    "zh_tw": dropped.ja,
+                    "ok": False,
+                    "truncated": False,
+                    "error": "翻譯佇列積壓略過",
+                    "provider_id": None,
+                    "used_fallback_provider": False,
+                }
+            )
         self._translate_queue.append(item)
         if self._translate_event is not None:
             self._translate_event.set()
@@ -342,40 +395,45 @@ class LivePipeline:
                     # VAD discarded a short (< min_speech_ms) noise burst; reset streaming encoder state cleanly.
                     self._nem_chunk_buf.clear()
                     self._nem_has_streamed = False
-                    self._nem_dirty = False
+                    cur_seq = self._nem_seg_seq
+                    self._mark_nem_seq_dirty(cur_seq)
                     with self._stream_ops_lock:
                         if len(self._stream_ops) < self._stream_ops_max + 8:
-                            self._stream_ops.append(("reset", None))
+                            self._stream_ops.append(("reset", cur_seq))
                     self._wake_asr_worker()
                     return
                 if not was_in_speech and (self._vad.in_speech or seg is not None):
                     self._nem_chunk_buf.clear()
                     self._nem_has_streamed = False
-                    self._nem_dirty = False
+                    with self._stream_ops_lock:
+                        self._nem_seg_seq += 1
                     for pre in self._nem_pre_roll:
                         self._nem_chunk_buf.append(pre)
                     self._nem_pre_roll.clear()
+                cur_seq = self._nem_seg_seq
                 self._nem_chunk_buf.append(frame_copy)
                 if seg is None:
                     if len(self._nem_chunk_buf) >= 5:
-                        self._flush_nemotron_chunk_buf()
+                        self._flush_nemotron_chunk_buf(cur_seq)
                     return
                 # Segment ended: flush remaining tail frames then queue finalize/fallback.
-                use_finalize = not self._nem_dirty
+                use_finalize = not self._is_nem_seq_dirty(cur_seq)
                 if use_finalize:
-                    self._flush_nemotron_chunk_buf()
-                    use_finalize = self._nem_has_streamed and not self._nem_dirty
+                    flushed_ok = self._flush_nemotron_chunk_buf(cur_seq)
+                    use_finalize = flushed_ok and self._nem_has_streamed and not self._is_nem_seq_dirty(cur_seq)
                 else:
                     self._nem_chunk_buf.clear()
                 self._nem_has_streamed = False
-                self._nem_dirty = False
                 if seg.forced_split:
                     self._forced_split_count += 1
                 with self._stream_ops_lock:
                     if len(self._stream_ops) >= self._stream_ops_max + 8:
-                        self._stream_ops.clear()
+                        # Evict only disposable chunk/reset ops; never wipe already-queued complete segments.
+                        kept = deque(op for op in self._stream_ops if op[0] == "seg")
+                        self._stream_ops = kept
+                        self._nem_dirty_seqs.add(cur_seq)
                         use_finalize = False
-                    self._stream_ops.append(("seg", (seg, use_finalize)))
+                    self._stream_ops.append(("seg", (cur_seq, seg, use_finalize)))
                 self._wake_asr_worker()
                 return
 
@@ -395,6 +453,32 @@ class LivePipeline:
                 self._error = msg
 
         return _on_audio_error
+
+    def _make_fatal_error_handler(self, run_id: int):
+        def _on_audio_fatal(msg: str) -> None:
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(self._schedule_fatal_teardown, run_id, msg)
+                except RuntimeError:
+                    pass
+
+        return _on_audio_fatal
+
+    def _schedule_fatal_teardown(self, run_id: int, msg: str) -> None:
+        if run_id != self._run_id:
+            return
+        if self._fatal_task is not None and not self._fatal_task.done():
+            return
+        self._fatal_task = asyncio.create_task(self._handle_capture_fatal(run_id, msg))
+
+    async def _handle_capture_fatal(self, run_id: int, msg: str) -> None:
+        async with self._control_lock:
+            if run_id != self._run_id:
+                return
+            self._error = msg
+            logger.error("Tearing down live pipeline after fatal capture error: %s", msg)
+            await self._stop_locked(preserve_error=msg)
 
     async def start(self) -> dict:
         # Capture generation BEFORE waiting on _control_lock so an earlier/concurrent stop cancels cleanly.
@@ -420,6 +504,8 @@ class LivePipeline:
             self._last_asr_ms = 0.0
             self._last_translate_ms = 0.0
             self._last_translate_fallback = False
+            self._last_provider_id = None
+            self._last_used_fallback_provider = False
             self._reset_telemetry()
             self._loop = loop
             self._seg_event = asyncio.Event()
@@ -454,6 +540,7 @@ class LivePipeline:
                 capture = LoopbackCapture(
                     on_frame=self._make_frame_handler(run_id),
                     on_error=self._make_error_handler(run_id),
+                    on_fatal_error=self._make_fatal_error_handler(run_id),
                 )
                 dev_info = await loop.run_in_executor(self._audio_executor, capture.start)
                 if self._stop_gen != start_gen or run_id != self._run_id:
@@ -502,68 +589,86 @@ class LivePipeline:
 
             return self.get_status()
 
-    async def stop(self) -> dict:
-        self._stop_gen += 1
-        async with self._control_lock:
-            token = self._session_token
-            if (
-                not self._running
-                and self._capture is None
-                and self._asr_task is None
-                and self._translate_task is None
-            ):
-                if token is not None:
-                    await self.translator.release_live_session(token)
-                    self._session_token = None
-                return self.get_status()
-
-            loop = asyncio.get_running_loop()
-            self._run_id += 1
-            self._running = False
-
-            capture = self._capture
-            self._capture = None
-            pump_exited = True
-            if capture is not None:
-                pump_exited = await loop.run_in_executor(self._audio_executor, capture.stop)
-                if not pump_exited:
-                    self._stale_capture = capture
-                    self._error = "Audio pump thread did not stop cleanly"
-                elif self._stale_capture is capture:
-                    self._stale_capture = None
-
-            tasks = [t for t in (self._asr_task, self._translate_task) if t is not None]
-            self._asr_task = None
-            self._translate_task = None
-            if self._seg_event is not None:
-                self._seg_event.set()
-            if self._translate_event is not None:
-                self._translate_event.set()
-            for task in tasks:
-                task.cancel()
-            for task in tasks:
-                try:
-                    await asyncio.wait_for(task, timeout=5.0)
-                except (asyncio.CancelledError, asyncio.TimeoutError):
-                    pass
-                except Exception as exc:
-                    logger.warning("Worker stop warning: %r", exc)
-
-            self._queue.clear()
-            self._reset_nemotron_stream_state()
-            self._translate_queue.clear()
-            if pump_exited:
-                self._vad.reset()
+    async def _stop_locked(self, preserve_error: str | None = None) -> dict:
+        token = self._session_token
+        if (
+            not self._running
+            and self._capture is None
+            and self._asr_task is None
+            and self._translate_task is None
+        ):
             if token is not None:
                 await self.translator.release_live_session(token)
                 self._session_token = None
-            logger.info("Live pipeline stopped (pump_exited=%s)", pump_exited)
+            if preserve_error is not None:
+                self._error = preserve_error
             return self.get_status()
+
+        loop = asyncio.get_running_loop()
+        self._run_id += 1
+        self._running = False
+
+        capture = self._capture
+        self._capture = None
+        pump_exited = True
+        if capture is not None:
+            pump_exited = await loop.run_in_executor(self._audio_executor, capture.stop)
+            if not pump_exited:
+                self._stale_capture = capture
+                self._error = "Audio pump thread did not stop cleanly"
+            elif self._stale_capture is capture:
+                self._stale_capture = None
+
+        tasks = [t for t in (self._asr_task, self._translate_task) if t is not None]
+        self._asr_task = None
+        self._translate_task = None
+        if self._seg_event is not None:
+            self._seg_event.set()
+        if self._translate_event is not None:
+            self._translate_event.set()
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await asyncio.wait_for(task, timeout=5.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            except Exception as exc:
+                logger.warning("Worker stop warning: %r", exc)
+
+        self._queue.clear()
+        self._reset_nemotron_stream_state()
+        self._translate_queue.clear()
+        if pump_exited:
+            self._vad.reset()
+        if token is not None:
+            await self.translator.release_live_session(token)
+            self._session_token = None
+        if preserve_error is not None:
+            self._error = preserve_error
+        logger.info("Live pipeline stopped (pump_exited=%s)", pump_exited)
+        return self.get_status()
+
+    async def stop(self) -> dict:
+        self._stop_gen += 1
+        async with self._control_lock:
+            return await self._stop_locked()
 
     async def shutdown(self) -> None:
         await self.stop()
-        self._asr_executor.shutdown(wait=False, cancel_futures=True)
-        self._audio_executor.shutdown(wait=False, cancel_futures=True)
+        if self._fatal_task is not None and not self._fatal_task.done():
+            try:
+                await asyncio.wait_for(self._fatal_task, timeout=5.0)
+            except (asyncio.CancelledError, TimeoutError, Exception):
+                pass
+        for name, exe in (("asr", self._asr_executor), ("audio", self._audio_executor)):
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(exe.shutdown, wait=True, cancel_futures=True),
+                    timeout=5.0,
+                )
+            except TimeoutError:
+                logger.warning("Live %s executor did not exit within 5s during shutdown", name)
 
     async def _asr_worker(self, run_id: int) -> None:
         loop = asyncio.get_running_loop()
@@ -594,7 +699,9 @@ class LivePipeline:
                         logger.warning("Nemotron reset error: %r", exc)
                     continue
                 if kind == "chunk":
-                    chunk_pcm = payload
+                    seq, chunk_pcm = payload  # type: ignore[misc]
+                    if self._is_nem_seq_dirty(seq):
+                        continue
                     try:
                         engine = self._ensure_streaming_asr()
                         if engine is not None:
@@ -607,10 +714,11 @@ class LivePipeline:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        self._nem_dirty = True
-                        logger.warning("Nemotron streaming chunk error: %r", exc)
+                        self._mark_nem_seq_dirty(seq)
+                        logger.warning("Nemotron streaming chunk error (seq=%d): %r", seq, exc)
                     continue
-                seg, use_streaming_finalize = payload  # type: ignore[misc]
+                seg_seq, seg, use_streaming_finalize = payload  # type: ignore[misc]
+                use_streaming_finalize = bool(use_streaming_finalize and not self._is_nem_seq_dirty(seg_seq))
             else:
                 seg = self._queue.get_nowait()
                 if seg is None:
@@ -723,6 +831,8 @@ class LivePipeline:
             final_wall = time.perf_counter()
             self._last_translate_ms = round(res.elapsed_ms, 1)
             self._last_translate_fallback = bool(res.fallback_to_source)
+            self._last_provider_id = res.provider_id
+            self._last_used_fallback_provider = bool(res.used_fallback_provider)
 
             if run_id != self._run_id or not self._running:
                 break
@@ -753,6 +863,8 @@ class LivePipeline:
                     "ok": bool(res.ok),
                     "truncated": bool(res.truncated),
                     "error": res.error,
+                    "provider_id": res.provider_id,
+                    "used_fallback_provider": bool(res.used_fallback_provider),
                 }
             )
 
@@ -779,6 +891,8 @@ class LivePipeline:
             "last_asr_ms": self._last_asr_ms,
             "last_translate_ms": self._last_translate_ms,
             "last_translate_fallback": self._last_translate_fallback,
+            "last_provider_id": self._last_provider_id,
+            "last_used_fallback_provider": self._last_used_fallback_provider,
             "captions_count": self._caption_id,
             "error": self._error,
             "telemetry": {
@@ -805,5 +919,6 @@ class LivePipeline:
                 "forced_split_count": self._forced_split_count,
                 "dropped_segments": qstats["dropped_segments"],
                 "translate_dropped": self._translate_dropped,
+                "dropped_final_events": sum(q.dropped_finals for q in self._subscribers),
             },
         }

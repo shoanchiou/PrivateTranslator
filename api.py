@@ -26,6 +26,7 @@ from core.jobs import (
 )
 from core.live import LivePipeline
 from core.translator import (
+    EndpointMismatchError,
     ModelSwitchError,
     Translator,
     TranslatorBusyError,
@@ -208,6 +209,10 @@ def create_app() -> FastAPI:
             timeout_sec=float(tr_cfg.get("timeout_sec", 15.0)),
             opencc_config=str(tr_cfg.get("opencc_config", "s2twp")),
             keep_alive=str(tr_cfg.get("keep_alive", "10m")),
+            profiles=tr_cfg.get("profiles"),
+            live_profile=str(tr_cfg.get("live_profile", "local_sakura")),
+            quality_profile=str(tr_cfg.get("quality_profile", "local_galtransl")),
+            allow_insecure_local_remote=bool(tr_cfg.get("allow_insecure_local_remote", False)),
         )
         live = LivePipeline(cfg=cfg, asr=asr, translator=translator)
         jobs = JobManager(cfg=cfg, asr=asr, translator=translator)
@@ -217,7 +222,8 @@ def create_app() -> FastAPI:
         app.state.translator = translator
         app.state.live = live
         app.state.jobs = jobs
-        app.state.instance_id = uuid.uuid4().hex[:12]
+        app.state.instance_id = getattr(app.state, "expected_instance_id", None) or uuid.uuid4().hex[:12]
+        app.state.admin_token = uuid.uuid4().hex
         app.state.shutting_down = bool(getattr(app.state, "shutting_down", False))
         app.state.overlay_callbacks = getattr(app.state, "overlay_callbacks", None)
 
@@ -235,6 +241,21 @@ def create_app() -> FastAPI:
     def _ensure_not_shutting_down() -> None:
         if getattr(app.state, "shutting_down", False):
             raise HTTPException(status_code=503, detail="服務正在關閉中")
+
+    def _require_provider_admin(request: Request) -> None:
+        raw_ct = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if raw_ct != "application/json":
+            raise HTTPException(
+                status_code=415,
+                detail="此管理端點僅接受 Content-Type: application/json",
+            )
+        expected = getattr(app.state, "admin_token", "")
+        supplied = request.headers.get("x-pt-admin-token") or ""
+        if not expected or supplied != expected:
+            raise HTTPException(
+                status_code=403,
+                detail="缺少或無效的本機管理憑證（請重新整理控制台）",
+            )
 
     @app.middleware("http")
     async def local_origin_guard(request: Request, call_next):
@@ -315,6 +336,73 @@ def create_app() -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # --- Order A: Multi-Provider Management Routes (Ollama / Modal / OpenAI-compatible) ---
+
+    @app.get("/v1/providers")
+    async def providers_get():
+        translator: Translator = app.state.translator
+        return {
+            **translator.get_providers_public(),
+            "admin_token": getattr(app.state, "admin_token", ""),
+        }
+
+    @app.put("/v1/providers")
+    async def providers_put(request: Request):
+        _ensure_not_shutting_down()
+        _require_provider_admin(request)
+        body = await _read_json_body(request, max_bytes=262_144)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="請求內容必須是 JSON 物件")
+        translator: Translator = app.state.translator
+        api_keys = body.get("api_keys")
+        if api_keys is not None and not isinstance(api_keys, dict):
+            raise HTTPException(status_code=400, detail="api_keys 必須是物件")
+        clear_keys = body.get("clear_api_keys")
+        if clear_keys is not None and not isinstance(clear_keys, list):
+            raise HTTPException(status_code=400, detail="clear_api_keys 必須是陣列")
+        try:
+            return translator.update_providers(
+                live_profile=body.get("live_profile"),
+                quality_profile=body.get("quality_profile"),
+                profiles=body.get("profiles"),
+                api_keys=api_keys,
+                clear_api_keys=clear_keys,
+                persist_cfg=app.state.config,
+            )
+        except TranslatorBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/providers/test")
+    async def providers_test(request: Request):
+        _ensure_not_shutting_down()
+        _require_provider_admin(request)
+        body = await _read_json_body(request, max_bytes=65_536)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="請求內容必須是 JSON 物件")
+        translator: Translator = app.state.translator
+        profile_payload = body.get("profile") if "profile" in body else body.get("profile_id")
+        if profile_payload is None:
+            raise HTTPException(status_code=400, detail="請提供 profile 或 profile_id")
+        override_key = body.get("api_key")
+        if override_key is not None and not isinstance(override_key, str):
+            raise HTTPException(status_code=400, detail="api_key 必須是字串")
+        raw_key_mode = body.get("key_mode")
+        if raw_key_mode is None:
+            key_mode = "override" if (isinstance(override_key, str) and override_key.strip()) else "stored"
+        elif isinstance(raw_key_mode, str):
+            key_mode = raw_key_mode.strip().lower()
+        else:
+            raise HTTPException(status_code=400, detail="key_mode 必須是 stored、override 或 clear")
+        if key_mode not in ("stored", "override", "clear"):
+            raise HTTPException(status_code=400, detail="key_mode 必須是 stored、override 或 clear")
+        return await translator.test_provider(
+            profile_payload,
+            key_mode=key_mode,
+            override_api_key=override_key,
+        )
+
     # --- M2 Glossary & Text Translation Routes ---
 
     @app.get("/v1/glossary")
@@ -354,9 +442,21 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail="use_glossary 必須是布林值")
 
         source_lang = body.get("source_lang")
+        eff_source_lang = "ja"
         if source_lang is not None:
-            if not isinstance(source_lang, str) or source_lang.strip().lower() not in ("ja", "ja-jp", "jp"):
-                raise HTTPException(status_code=400, detail="v1 僅支援日文來源語言（source_lang: 'ja'）")
+            if not isinstance(source_lang, str):
+                raise HTTPException(status_code=400, detail="source_lang 必須是字串")
+            sl = source_lang.strip().lower()
+            prof = translator.get_profile_for_mode(mode if mode in ("live", "quality") else "quality")
+            allowed = ("ja", "ja-jp", "jp", "auto", "en", "ko", "zh") if prof.prompt_style == "general" else ("ja", "ja-jp", "jp")
+            if sl not in allowed:
+                hint = "若要翻譯非日語，請先於「雲端／模型」切換提示詞風格為「通用多語」" if prof.prompt_style != "general" else "不支援的來源語言"
+                raise HTTPException(status_code=400, detail=hint)
+            eff_source_lang = sl
+
+        expected_endpoint_sig = body.get("expected_endpoint_sig")
+        if expected_endpoint_sig is not None and not isinstance(expected_endpoint_sig, str):
+            raise HTTPException(status_code=400, detail="expected_endpoint_sig 必須是字串")
 
         if context is not None and not isinstance(context, list):
             raise HTTPException(status_code=400, detail="context 必須是陣列")
@@ -368,10 +468,12 @@ def create_app() -> FastAPI:
                 context=context,
                 use_glossary=use_glossary,
                 is_disconnected=request.is_disconnected,
+                source_lang=eff_source_lang,
+                expected_endpoint_sig=expected_endpoint_sig,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except TranslatorBusyError as exc:
+        except (TranslatorBusyError, EndpointMismatchError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ModelSwitchError, TranslatorFatalError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc

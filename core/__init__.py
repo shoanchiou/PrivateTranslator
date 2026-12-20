@@ -5,12 +5,15 @@ from __future__ import annotations
 import copy
 import json
 import os
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 GLOSSARY_PATH = PROJECT_ROOT / "glossary.json"
+_CONFIG_LOCK = threading.RLock()
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "server": {
@@ -18,12 +21,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "port": 18765,
     },
     "asr": {
-        "model_path": r"D:\VoiceTranslate2\models\whisper\kotoba",
-        "sensevoice_model_path": r"D:\VoiceTranslate3\runtime\models\sensevoice\model.int8.onnx",
-        "sensevoice_tokens_path": r"D:\VoiceTranslate3\runtime\models\sensevoice\tokens.txt",
+        "model_path": str(PROJECT_ROOT / "models" / "whisper" / "kotoba"),
+        "sensevoice_model_path": str(PROJECT_ROOT / "models" / "sensevoice" / "model.int8.onnx"),
+        "sensevoice_tokens_path": str(PROJECT_ROOT / "models" / "sensevoice" / "tokens.txt"),
         "sensevoice_use_itn": True,
         "live_asr_engine": "sensevoice",
-        "nemotron_model_dir": r"D:\PrivateTranslator\models\nemotron-3.5-160ms-int8",
+        "nemotron_model_dir": str(PROJECT_ROOT / "models" / "nemotron-3.5-160ms-int8"),
         "language": "ja",
         "device": "cpu",
         "compute_type": "int8",
@@ -32,7 +35,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "beam_size_quality": 5,
     },
     "vad_live": {
-        "model_path": r"D:\VoiceTranslate2\models\silero_vad.onnx",
+        "model_path": str(PROJECT_ROOT / "models" / "silero_vad.onnx"),
         "threshold": 0.30,
         "end_threshold": 0.20,
         "min_silence_ms": 350,
@@ -44,7 +47,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "queue_maxsize": 6,
     },
     "vad": {
-        "model_path": r"D:\VoiceTranslate2\models\silero_vad.onnx",
+        "model_path": str(PROJECT_ROOT / "models" / "silero_vad.onnx"),
         "threshold": 0.30,
         "min_silence_ms": 500,
         "pre_pad_ms": 300,
@@ -66,6 +69,63 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "timeout_sec": 15.0,
         "opencc_config": "s2twp",
         "keep_alive": "10m",
+        "allow_insecure_local_remote": False,
+        "live_profile": "local_sakura",
+        "quality_profile": "local_galtransl",
+        "profiles": [
+            {
+                "id": "local_sakura",
+                "name": "本機 Sakura-1.5B（即時／快速）",
+                "kind": "ollama",
+                "base_url": "http://127.0.0.1:11434",
+                "model": "sakura-1.5b:latest",
+                "prompt_style": "sakura",
+                "timeout_sec": 15.0,
+                "live_timeout_sec": 2.5,
+                "num_ctx": 2048,
+                "fallback_to_local": False,
+                "builtin": True,
+            },
+            {
+                "id": "local_galtransl",
+                "name": "本機 GalTransl-4B（精翻）",
+                "kind": "ollama",
+                "base_url": "http://127.0.0.1:11434",
+                "model": "hf.co/SakuraLLM/GalTransl-v4-4B-2601:Q5_K_S",
+                "prompt_style": "galtransl",
+                "timeout_sec": 45.0,
+                "live_timeout_sec": 15.0,
+                "num_ctx": 4096,
+                "fallback_to_local": False,
+                "builtin": True,
+            },
+            {
+                "id": "modal_remote",
+                "name": "Modal Serverless GPU（$30/月）",
+                "kind": "openai_compat",
+                "base_url": "",
+                "model": "sakura-14b",
+                "prompt_style": "sakura",
+                "timeout_sec": 90.0,
+                "live_timeout_sec": 6.0,
+                "num_ctx": 4096,
+                "fallback_to_local": True,
+                "builtin": True,
+            },
+            {
+                "id": "custom_remote",
+                "name": "自訂遠端 API（OpenAI-compatible）",
+                "kind": "openai_compat",
+                "base_url": "",
+                "model": "sakura-14b",
+                "prompt_style": "general",
+                "timeout_sec": 60.0,
+                "live_timeout_sec": 5.0,
+                "num_ctx": 4096,
+                "fallback_to_local": True,
+                "builtin": True,
+            },
+        ],
     },
     "overlay": {
         "font_size": 24,
@@ -107,12 +167,33 @@ def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
 
 def save_config(cfg: dict[str, Any], path: str | os.PathLike[str] | None = None) -> None:
     cfg_path = Path(path) if path is not None else CONFIG_PATH
-    tmp_path = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
-    tmp_path.write_text(
-        json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(tmp_path, cfg_path)
+    with _CONFIG_LOCK:
+        tmp_path = cfg_path.with_name(f"{cfg_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp_path.write_text(
+                json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, cfg_path)
+        except BaseException:
+            try:
+                if tmp_path.is_file():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+
+
+def update_config(
+    mutator: Callable[[dict[str, Any]], None],
+    path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Read-modify-write config.json atomically under a single process-wide lock."""
+    with _CONFIG_LOCK:
+        cfg = load_config(path)
+        mutator(cfg)
+        save_config(cfg, path)
+        return cfg
 
 
 def load_glossary(path: str | os.PathLike[str] | None = None) -> dict[str, str]:
