@@ -267,11 +267,16 @@ class ApplicationController(QObject):
                     "cancelled": False,
                     "started": False,
                     "result": None,
+                    "error": None,
                     "done": threading.Event(),
                 }
                 self.apply_overlay_prefs_sync_requested.emit(req)
                 if req["done"].wait(timeout=timeout_sec):
-                    return dict(req["result"] if isinstance(req["result"], dict) else self._prefs_snapshot)
+                    if req["error"] is not None:
+                        raise req["error"]
+                    if not isinstance(req["result"], dict):
+                        raise RuntimeError("浮窗設定套用未回傳確認結果")
+                    return dict(req["result"])
                 with req["lock"]:
                     if not req["started"]:
                         req["cancelled"] = True
@@ -420,6 +425,8 @@ class ApplicationController(QObject):
         try:
             self._on_apply_overlay_prefs(req["prefs"])
             req["result"] = dict(self._prefs_snapshot)
+        except Exception as exc:
+            req["error"] = exc
         finally:
             req["done"].set()
 

@@ -390,6 +390,11 @@ def create_app() -> FastAPI:
         if "click_through" in body:
             if not isinstance(body["click_through"], bool):
                 raise HTTPException(status_code=400, detail="click_through 必須是布林值")
+            if updates:
+                raise HTTPException(
+                    status_code=400,
+                    detail="click_through 必須獨立更新，不可與其他外觀設定合併提交",
+                )
             runtime_updates["click_through"] = body["click_through"]
 
         if updates:
@@ -407,6 +412,8 @@ def create_app() -> FastAPI:
                 return cb["apply_prefs"](runtime_updates)
             except TimeoutError as exc:
                 raise HTTPException(status_code=504, detail=str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"套用浮窗設定失敗：{exc}") from exc
 
         ov = load_config().get("overlay", {})
         return {

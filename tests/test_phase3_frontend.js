@@ -384,10 +384,11 @@ async function testR3_3_TimeoutReconcileStatusClassification() {
           throw e;
         },
         listJobs: async () => {
+          if (!reqId) return { jobs: [] };
           const st = c.seq[Math.min(pollIdx, c.seq.length - 1)];
           pollIdx++;
           return {
-            jobs: st === "missing" || !reqId ? [] : [{ id: "jx", status: st, filename: "t.srt", error: "boom", client_request_id: reqId }]
+            jobs: st === "missing" ? [] : [{ id: "jx", status: st, filename: "t.srt", error: "boom", client_request_id: reqId }]
           };
         }
       }
@@ -406,11 +407,44 @@ async function testR3_3_TimeoutReconcileStatusClassification() {
     await h.getEl("fileStart").onclick();
     const retained = h.getEl("filePickedName").textContent === "t.srt" && !h.getEl("filePicked").hidden;
     assert.strictEqual(retained, c.expectRetained, `seq=${c.seq}: expected retained=${c.expectRetained}, got ${retained}`);
+    if (c.seq.length > 1) {
+      assert.ok(pollIdx >= c.seq.length, `seq=${c.seq}: expected at least ${c.seq.length} reconcile polls, got ${pollIdx}`);
+    }
     if (c.expectUnconfirmed) {
       assert.ok(h.getEl("fileError").textContent.includes("未確認提交成功"), h.getEl("fileError").textContent);
     }
   }
-  console.log("PASS [R3-3] timeout reconcile classifies queued, uploading->running, cancelling->cancelled, uploading, failed, cancelled, missing");
+  console.log("PASS [R3-3+T4] timeout reconcile polls real transitions without premature index bump");
+}
+
+async function testT1_WebLiveStartStopGenAndInstance() {
+  const startCalls = [];
+  let retries = 0;
+  const h = makeHarness({
+    kernelOverrides: {
+      retry: () => { retries++; },
+      start: async payload => { startCalls.push(payload); return { running: false, starting: false, cancelled: true }; }
+    }
+  });
+  // Missing stop_generation blocks start and triggers retry
+  h.bringOnline({ instance_id: "i1", translator: { live_endpoint_sig: "s1", quality_endpoint_sig: "q1" } });
+  await flush();
+  await h.getEl("start").onclick();
+  assert.strictEqual(startCalls.length, 0, "must block start when stop_generation is missing");
+  assert.ok(retries >= 1);
+
+  // Present stop_generation=0 is allowed and sent with instance_id; cancelled response triggers resync without auto-retry
+  const retriesBefore = retries;
+  h.kernelCallbacks.onStatus({ running: false, starting: false, stop_generation: 0 });
+  await h.getEl("start").onclick();
+  assert.strictEqual(startCalls.length, 1);
+  assert.strictEqual(JSON.stringify(startCalls[0]), JSON.stringify({
+    expected_endpoint_sig: "s1",
+    expected_stop_gen: 0,
+    expected_instance_id: "i1"
+  }));
+  assert.strictEqual(retries, retriesBefore + 1, "cancelled start must trigger retry/resync");
+  console.log("PASS [T1-FE] Web #start requires & sends expected_stop_gen (incl. 0) + expected_instance_id and handles cancelled cleanly");
 }
 
 async function testP2RetryMergeAndP3_2_6_9() {
@@ -492,6 +526,7 @@ async function testP2RetryMergeAndP3_2_6_9() {
   await testR3_1_SubfolderToctouAndGreekSigma();
   await testR3_2_StaleInstanceInvalidation();
   await testR3_3_TimeoutReconcileStatusClassification();
+  await testT1_WebLiveStartStopGenAndInstance();
   await testP2RetryMergeAndP3_2_6_9();
   console.log("ALL PHASE 3 FRONTEND REGRESSION TESTS PASSED");
 })().catch(err => {

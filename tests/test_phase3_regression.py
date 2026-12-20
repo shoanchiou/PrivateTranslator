@@ -67,8 +67,23 @@ def _make_isolated_live(prof: ProviderProfile) -> tuple[LivePipeline, SimpleName
         def get_profile_for_mode(self, mode):
             return prof
 
-    class _SentinelCaptureError(RuntimeError):
-        pass
+    class _FakeCapture:
+        def __init__(self, on_frame, on_error=None, on_fatal_error=None):
+            self._on_frame = on_frame
+            self._on_error = on_error
+            self._on_fatal_error = on_fatal_error
+            self.device_name = "fake-loopback"
+            self.pump_alive = False
+            self.level = 0.0
+            self.overflow_count = 0
+            self.high_water_warning = False
+
+        def start(self):
+            state.capture_starts += 1
+            return {"name": "fake-loopback"}
+
+        def stop(self):
+            return True
 
     pipe = LivePipeline.__new__(LivePipeline)
     pipe.translator = _FakeTr()
@@ -80,6 +95,11 @@ def _make_isolated_live(prof: ProviderProfile) -> tuple[LivePipeline, SimpleName
     pipe._session_token = None
     pipe._live_asr_engine = "sensevoice"
     pipe._device_name = "mock"
+    pipe._language = "ja"
+    pipe._run_id = 0
+    pipe._seg_event = None
+    pipe._translate_event = None
+    pipe._loop = None
     pipe._queue = SimpleNamespace(stats=lambda: {"queue_size": 0, "queue_maxsize": 10, "dropped_segments": 0, "backlog_warning": False}, clear=lambda **kw: None)
     pipe._translate_queue = []
     pipe._last_asr_ms = 0.0
@@ -101,8 +121,23 @@ def _make_isolated_live(prof: ProviderProfile) -> tuple[LivePipeline, SimpleName
     pipe._vad = SimpleNamespace(reset=lambda: None)
     pipe._capture = None
     pipe._history = []
-    pipe._sentinel_err = _SentinelCaptureError
+    pipe._fake_capture_cls = _FakeCapture
+    pipe._asr_task = None
+    pipe._translate_task = None
+    pipe._fatal_task = None
+    pipe.cfg = {"audio": {}}
+    pipe.asr = SimpleNamespace(ensure_loaded=lambda **kw: None)
+    pipe._ensure_live_asr_ready = lambda: None
+    pipe._asr_executor = None
+    pipe._audio_executor = None
+    pipe._warmup_live_asr = lambda: None
+    pipe._asr_worker = lambda run_id: asyncio.sleep(0)
+    pipe._translate_worker = lambda run_id: asyncio.sleep(0)
+    pipe._make_frame_handler = lambda run_id: (lambda *_a: None)
+    pipe._make_error_handler = lambda run_id: (lambda *_a: None)
+    pipe._make_fatal_error_handler = lambda run_id: (lambda *_a: None)
     pipe.nemotron_available = lambda: False
+    pipe.translator.warmup_live = lambda: asyncio.sleep(0)
 
     async def _fake_stop_locked(preserve_error=None):
         pipe._running = False
@@ -114,6 +149,8 @@ def _make_isolated_live(prof: ProviderProfile) -> tuple[LivePipeline, SimpleName
 
 
 async def test_s1_and_p3_2_live_start_guards() -> None:
+    import core.live as live_mod
+
     remote_prof = _make_profile("openai_compat", "remote_14b", "https://example.invalid/v1", "sakura-14b")
     local_prof = _make_profile("ollama", "local_15b", "http://127.0.0.1:11434", "sakura-1.5b")
 
@@ -123,18 +160,14 @@ async def test_s1_and_p3_2_live_start_guards() -> None:
         await pipe_remote.start(expected_endpoint_sig=None)
         raise AssertionError("Expected EndpointMismatchError for remote with missing sig")
     except EndpointMismatchError:
-        assert st_remote.acquired == 1 and st_remote.released == 1
+        assert st_remote.acquired == 1 and st_remote.released == 1 and st_remote.capture_starts == 0
 
-    # 2. Local profile with missing sig passes endpoint check and acquires session
+    # 2. Local profile with missing sig starts cleanly and increments real FakeCapture counter (positive control)
     pipe_local, st_local = _make_isolated_live(local_prof)
-    # Trigger deterministic stop right after session acquisition by checking _stop_gen mismatch only after checking local path
-    try:
-        await pipe_local.start(expected_endpoint_sig=None)
-    except EndpointMismatchError:
-        raise AssertionError("Local profile should allow empty-body start")
-    except AttributeError as exc:
-        # Expected: stub LivePipeline intentionally omits full _history/_seg_event init after acquiring session
-        assert st_local.acquired == 1, f"expected session acquired before stub boundary, got {exc}"
+    with patch.object(live_mod, "LoopbackCapture", pipe_local._fake_capture_cls):
+        res_ok = await pipe_local.start(expected_endpoint_sig=None, expected_stop_gen=0)
+    assert res_ok.get("running") is True
+    assert st_local.acquired == 1 and st_local.capture_starts == 1, st_local
 
     # 3. S1 out-of-order: stop arrives FIRST, delayed start arrives with stale expected_stop_gen
     pipe_ooo, st_ooo = _make_isolated_live(remote_prof)
@@ -142,10 +175,11 @@ async def test_s1_and_p3_2_live_start_guards() -> None:
     assert old_gen == 0
     await pipe_ooo.stop()
     assert pipe_ooo.get_status()["stop_generation"] == 1
-    res = await pipe_ooo.start(
-        expected_endpoint_sig=remote_prof.endpoint_signature(),
-        expected_stop_gen=old_gen,
-    )
+    with patch.object(live_mod, "LoopbackCapture", pipe_ooo._fake_capture_cls):
+        res = await pipe_ooo.start(
+            expected_endpoint_sig=remote_prof.endpoint_signature(),
+            expected_stop_gen=old_gen,
+        )
     assert res.get("cancelled") is True
     assert res.get("running") is False
     assert st_ooo.capture_starts == 0
@@ -171,7 +205,21 @@ async def test_s1_and_p3_2_live_start_guards() -> None:
         r_bool_gen = await client.post("/v1/live/start", json={"expected_stop_gen": True})
         assert r_bool_gen.status_code == 400, r_bool_gen.status_code
 
-    print("PASS [S1+P3-2-BE] out-of-order stop cancels delayed start (0 capture/0 session); remote sig guard; ASGITransport 413/409/400")
+        # T2: mixed click_through + persisted style rejected BEFORE writing config.json
+        with patch.object(api_mod, "update_config") as mock_upd:
+            r_mixed = await client.put("/v1/overlay/prefs", json={"style": "cinema", "click_through": True})
+            assert r_mixed.status_code == 400, r_mixed.status_code
+            assert mock_upd.call_count == 0, "update_config must NOT run for rejected mixed PUT"
+
+        # T3: Qt slot exception propagates as HTTP 500 instead of stale HTTP 200
+        def _boom(_prefs):
+            raise RuntimeError("fake GUI error")
+
+        app.state.overlay_callbacks = {"apply_prefs": _boom}
+        r_err = await client.put("/v1/overlay/prefs", json={"click_through": True})
+        assert r_err.status_code == 500, r_err.status_code
+
+    print("PASS [S1+T2+T3+P3-2-BE] real FakeCapture (1 vs 0), remote sig guard, ASGITransport 413/409/400/500")
 
 
 async def test_p3_4_capacity_reservation_and_flush_cancel() -> None:
