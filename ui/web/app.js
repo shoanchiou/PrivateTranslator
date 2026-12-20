@@ -886,8 +886,6 @@
   let recoveredJobs = false;
   let syncedOverlayPrefs = false;
   let lastInstanceId = "";
-  let liveStopGen = null;
-  let liveStopGenInstanceId = "";
   let jobsFetchSeq = 0;
   let jobsFetchInFlight = false;
   let overlayPrefsSeq = 0;
@@ -929,8 +927,6 @@
     if (resetOverlaySync) {
       ++overlayPrefsSeq;
       syncedOverlayPrefs = false;
-      liveStopGen = null;
-      liveStopGenInstanceId = "";
     }
   }
 
@@ -2162,10 +2158,6 @@
         activeDraft = null;
       }
       live = status;
-      if (Number.isSafeInteger(status?.stop_generation) && status.stop_generation >= 0) {
-        liveStopGen = status.stop_generation;
-        if (lastInstanceId) liveStopGenInstanceId = lastInstanceId;
-      }
       if (live.running && needsSession) beginSession();
       if (live.starting && current === demo) show(latest);
       controls();
@@ -2182,10 +2174,6 @@
           renderJobGrid();
         }
         lastInstanceId = snapshot.instance_id;
-      }
-      if (Number.isSafeInteger(snapshot?.live?.stop_generation) && snapshot.live.stop_generation >= 0) {
-        liveStopGen = snapshot.live.stop_generation;
-        liveStopGenInstanceId = snapshot?.instance_id || lastInstanceId || "";
       }
       const serverHasJob = !!(snapshot?.job && ACTIVE_JOB_STATUSES.has(snapshot.job.status)) || snapshot?.translator?.busy_mode === "job";
       const localHasJob = _hasActiveServerJobs() || !!(activeJob && ACTIVE_JOB_STATUSES.has(activeJob.status));
@@ -2206,11 +2194,8 @@
     if (action === "start") {
       const liveSig = health?.translator?.live_endpoint_sig || "";
       const instId = health?.instance_id || "";
-      const stopGen = (Number.isSafeInteger(live?.stop_generation) && live.stop_generation >= 0)
-        ? live.stop_generation
-        : liveStopGen;
-      const genMatchesInst = !liveStopGenInstanceId || liveStopGenInstanceId === instId;
-      if (!liveSig || !instId || !Number.isSafeInteger(stopGen) || stopGen < 0 || !genMatchesInst) {
+      const stopGen = health?.live?.stop_generation;
+      if (!liveSig || !instId || !Number.isSafeInteger(stopGen) || stopGen < 0) {
         kernel.retry();
         failure = "正在同步最新收音狀態與模型端點，請稍候再按開始收音。";
         controls();

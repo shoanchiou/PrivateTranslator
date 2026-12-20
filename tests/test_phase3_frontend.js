@@ -426,25 +426,30 @@ async function testT1_WebLiveStartStopGenAndInstance() {
       start: async payload => { startCalls.push(payload); return { running: false, starting: false, cancelled: true }; }
     }
   });
-  // Missing stop_generation blocks start and triggers retry
-  h.bringOnline({ instance_id: "i1", translator: { live_endpoint_sig: "s1", quality_endpoint_sig: "q1" } });
+  // Missing health.live.stop_generation blocks start even if status had a stale generation
+  h.bringOnline({ instance_id: "A", translator: { live_endpoint_sig: "s1", quality_endpoint_sig: "q1" } });
+  h.kernelCallbacks.onStatus({ running: false, starting: false, stop_generation: 1 });
   await flush();
   await h.getEl("start").onclick();
-  assert.strictEqual(startCalls.length, 0, "must block start when stop_generation is missing");
+  assert.strictEqual(startCalls.length, 0, "must block start when health.live.stop_generation is missing");
   assert.ok(retries >= 1);
 
-  // Present stop_generation=0 is allowed and sent with instance_id; cancelled response triggers resync without auto-retry
+  // U1 cross-instance: instance A status has stop_generation=1, restart to instance B where health arrives FIRST with stop_generation=0
   const retriesBefore = retries;
-  h.kernelCallbacks.onStatus({ running: false, starting: false, stop_generation: 0 });
+  h.kernelCallbacks.onHealth({
+    instance_id: "B",
+    live: { stop_generation: 0 },
+    translator: { live_endpoint_sig: "s1", quality_endpoint_sig: "q1" }
+  });
   await h.getEl("start").onclick();
   assert.strictEqual(startCalls.length, 1);
   assert.strictEqual(JSON.stringify(startCalls[0]), JSON.stringify({
     expected_endpoint_sig: "s1",
     expected_stop_gen: 0,
-    expected_instance_id: "i1"
-  }));
+    expected_instance_id: "B"
+  }), `must read all 3 fields atomically from health B, got ${JSON.stringify(startCalls[0])}`);
   assert.strictEqual(retries, retriesBefore + 1, "cancelled start must trigger retry/resync");
-  console.log("PASS [T1-FE] Web #start requires & sends expected_stop_gen (incl. 0) + expected_instance_id and handles cancelled cleanly");
+  console.log("PASS [T1+U1-FE] atomic health snapshot prevents cross-instance stale stop_generation & handles cancelled cleanly");
 }
 
 async function testP2RetryMergeAndP3_2_6_9() {
