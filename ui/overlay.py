@@ -66,11 +66,25 @@ FONT_CHOICES: list[tuple[str, str]] = [
 VALID_FONT_FAMILIES = frozenset(fam for _label, fam in FONT_CHOICES)
 
 
+_LAST_WIN32_CLICK_THROUGH_ACTUAL: bool | None = None
+
+
+def _read_win32_ex_style(get_long, hwnd_ptr, gwl_exstyle: int) -> tuple[bool, int]:
+    ctypes.set_last_error(0)
+    val = int(get_long(hwnd_ptr, gwl_exstyle))
+    if val == 0 and ctypes.get_last_error() != 0:
+        return False, 0
+    return True, val
+
+
 def _apply_win32_click_through(hwnd: int, enabled: bool) -> bool:
-    """Toggle Win32 WS_EX_TRANSPARENT and verify the resulting extended style."""
+    """Toggle Win32 WS_EX_TRANSPARENT, verify readback, and rollback native style on partial failure."""
+    global _LAST_WIN32_CLICK_THROUGH_ACTUAL
+    _LAST_WIN32_CLICK_THROUGH_ACTUAL = None
     if sys.platform != "win32" or not hwnd:
         return False
     if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+        _LAST_WIN32_CLICK_THROUGH_ACTUAL = bool(enabled)
         return True
     try:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -96,21 +110,40 @@ def _apply_win32_click_through(hwnd: int, enabled: bool) -> bool:
         ]
         user32.SetWindowPos.restype = ctypes.c_int
 
-        ex_style = int(get_long(ctypes.c_void_p(hwnd), GWL_EXSTYLE))
+        hwnd_ptr = ctypes.c_void_p(hwnd)
+        ok_orig, orig_style = _read_win32_ex_style(get_long, hwnd_ptr, GWL_EXSTYLE)
+        if not ok_orig:
+            return False
+
         if enabled:
-            new_style = ex_style | WS_EX_LAYERED | WS_EX_TRANSPARENT
+            new_style = orig_style | WS_EX_LAYERED | WS_EX_TRANSPARENT
         else:
-            new_style = (ex_style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
+            new_style = (orig_style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
 
         ctypes.set_last_error(0)
-        prev = int(set_long(ctypes.c_void_p(hwnd), GWL_EXSTYLE, new_style))
+        prev = int(set_long(hwnd_ptr, GWL_EXSTYLE, new_style))
         if prev == 0 and ctypes.get_last_error() != 0:
+            _LAST_WIN32_CLICK_THROUGH_ACTUAL = bool(orig_style & WS_EX_TRANSPARENT)
             return False
-        swp_ok = user32.SetWindowPos(ctypes.c_void_p(hwnd), None, 0, 0, 0, 0, SWP_FLAGS)
-        if not swp_ok:
-            return False
-        actual = int(get_long(ctypes.c_void_p(hwnd), GWL_EXSTYLE))
-        return bool(actual & WS_EX_TRANSPARENT) == bool(enabled)
+
+        swp_ok = bool(user32.SetWindowPos(hwnd_ptr, None, 0, 0, 0, 0, SWP_FLAGS))
+        ok_after, actual_style = _read_win32_ex_style(get_long, hwnd_ptr, GWL_EXSTYLE)
+        if swp_ok and ok_after and bool(actual_style & WS_EX_TRANSPARENT) == bool(enabled):
+            _LAST_WIN32_CLICK_THROUGH_ACTUAL = bool(enabled)
+            return True
+
+        # Partial failure after style mutation: attempt full native rollback and re-read actual flag.
+        ctypes.set_last_error(0)
+        set_long(hwnd_ptr, GWL_EXSTYLE, orig_style)
+        user32.SetWindowPos(hwnd_ptr, None, 0, 0, 0, 0, SWP_FLAGS)
+        ok_rb, rb_style = _read_win32_ex_style(get_long, hwnd_ptr, GWL_EXSTYLE)
+        if ok_rb:
+            _LAST_WIN32_CLICK_THROUGH_ACTUAL = bool(rb_style & WS_EX_TRANSPARENT)
+        elif ok_after:
+            _LAST_WIN32_CLICK_THROUGH_ACTUAL = bool(actual_style & WS_EX_TRANSPARENT)
+        else:
+            _LAST_WIN32_CLICK_THROUGH_ACTUAL = None
+        return False
     except Exception:
         return False
 
@@ -481,7 +514,7 @@ class SubtitleOverlay(QWidget):
     status_received = Signal(dict)
     ws_state_changed = Signal(bool)
     action_error = Signal(str)
-    action_finished = Signal()
+    action_finished = Signal(int)
     visibility_changed = Signal(bool)
     hidden_by_user = Signal()
     click_through_changed = Signal(bool)
@@ -524,6 +557,8 @@ class SubtitleOverlay(QWidget):
         self._running = False
         self._starting = False
         self._busy = False
+        self._pending_action: str | None = None
+        self._action_gen = 0
         self._ws_connected = False
         self._last_error: str | None = None
         self._drag_pos: QPoint | None = None
@@ -892,42 +927,7 @@ class SubtitleOverlay(QWidget):
         self._lock_btn.setAccessibleName("解除滑鼠穿透鎖定" if self._click_through else "鎖定字幕（滑鼠穿透）")
         self._lock_btn.blockSignals(blocked)
 
-    def _rollback_click_through(self, reason: str) -> None:
-        was_locked = self._click_through
-        self._click_through = False
-        self._sync_lock_btn()
-        if hasattr(self, "_grip"):
-            self._grip.show()
-        self._show_toolbar()
-        self.update()
-        if was_locked:
-            self.click_through_changed.emit(False)
-            self.prefs_changed.emit(self.get_prefs())
-        self.click_through_failed.emit(reason)
-
-    def set_click_through(self, enabled: bool) -> bool:
-        target = bool(enabled)
-        changed = target != self._click_through
-        try:
-            ok = _apply_win32_click_through(int(self.winId()), target)
-        except Exception:
-            ok = False
-        if not ok:
-            self._sync_lock_btn()
-            if self._click_through:
-                if hasattr(self, "_toolbar_wrap"):
-                    self._toolbar_wrap.hide()
-                if hasattr(self, "_grip"):
-                    self._grip.hide()
-            else:
-                if hasattr(self, "_grip"):
-                    self._grip.show()
-                self._show_toolbar()
-            self.update()
-            self.click_through_failed.emit("無法切換滑鼠穿透鎖定（Windows 視窗旗標套用失敗）")
-            return self._click_through
-
-        self._click_through = target
+    def _sync_click_through_ui(self) -> None:
         self._sync_lock_btn()
         if self._click_through:
             self._hide_timer.stop()
@@ -935,13 +935,57 @@ class SubtitleOverlay(QWidget):
                 self._toolbar_wrap.hide()
             if hasattr(self, "_grip"):
                 self._grip.hide()
-            QTimer.singleShot(0, self._reapply_click_through_if_locked)
         else:
             if hasattr(self, "_grip"):
                 self._grip.show()
             self._show_toolbar()
         self.update()
-        if changed:
+
+    def _rollback_click_through(self, reason: str) -> None:
+        global _LAST_WIN32_CLICK_THROUGH_ACTUAL
+        was_locked = self._click_through
+        _LAST_WIN32_CLICK_THROUGH_ACTUAL = None
+        try:
+            cleared = _apply_win32_click_through(int(self.winId()), False)
+        except Exception:
+            cleared = False
+        if cleared:
+            self._click_through = False
+        elif _LAST_WIN32_CLICK_THROUGH_ACTUAL is not None:
+            self._click_through = bool(_LAST_WIN32_CLICK_THROUGH_ACTUAL)
+        else:
+            self._click_through = False
+        self._sync_click_through_ui()
+        if self._click_through != was_locked:
+            self.click_through_changed.emit(self._click_through)
+            self.prefs_changed.emit(self.get_prefs())
+        self.click_through_failed.emit(reason)
+
+    def set_click_through(self, enabled: bool) -> bool:
+        global _LAST_WIN32_CLICK_THROUGH_ACTUAL
+        target = bool(enabled)
+        prev_locked = self._click_through
+        _LAST_WIN32_CLICK_THROUGH_ACTUAL = None
+        try:
+            ok = _apply_win32_click_through(int(self.winId()), target)
+        except Exception:
+            ok = False
+        if not ok:
+            actual = _LAST_WIN32_CLICK_THROUGH_ACTUAL
+            if actual is not None:
+                self._click_through = bool(actual)
+            self._sync_click_through_ui()
+            if self._click_through != prev_locked:
+                self.click_through_changed.emit(self._click_through)
+                self.prefs_changed.emit(self.get_prefs())
+            self.click_through_failed.emit("無法切換滑鼠穿透鎖定（Windows 視窗旗標套用失敗）")
+            return self._click_through
+
+        self._click_through = target
+        self._sync_click_through_ui()
+        if self._click_through:
+            QTimer.singleShot(0, self._reapply_click_through_if_locked)
+        if self._click_through != prev_locked:
             self.click_through_changed.emit(self._click_through)
             self.prefs_changed.emit(self.get_prefs())
         return self._click_through
@@ -1158,16 +1202,18 @@ class SubtitleOverlay(QWidget):
                 self._canvas.set_placeholder("聆聽中…")
                 self._canvas.set_entries(self._entries)
 
-        if not self._busy:
-            if starting:
-                self._toggle_btn.setText("■ 取消")
-                self._toggle_btn.setEnabled(True)
-            elif running:
-                self._toggle_btn.setText("■ 停止")
-                self._toggle_btn.setEnabled(True)
-            else:
-                self._toggle_btn.setText("▶ 開始")
-                self._toggle_btn.setEnabled(True)
+        if self._pending_action == "stop":
+            self._toggle_btn.setText("停止中…")
+            self._toggle_btn.setEnabled(False)
+        elif starting or self._pending_action == "start":
+            self._toggle_btn.setText("■ 取消")
+            self._toggle_btn.setEnabled(True)
+        elif running:
+            self._toggle_btn.setText("■ 停止")
+            self._toggle_btn.setEnabled(True)
+        else:
+            self._toggle_btn.setText("▶ 開始")
+            self._toggle_btn.setEnabled(True)
 
         parts: list[str] = []
         color = "#CBD5E1"
@@ -1238,8 +1284,11 @@ class SubtitleOverlay(QWidget):
                 "background: rgba(239,68,68,0.22); border-radius: 6px;"
             )
 
-    def _on_action_finished(self) -> None:
+    def _on_action_finished(self, gen: int) -> None:
+        if gen != self._action_gen:
+            return
         self._busy = False
+        self._pending_action = None
         self._toggle_btn.setEnabled(True)
         if self._starting:
             self._toggle_btn.setText("■ 取消")
@@ -1263,19 +1312,26 @@ class SubtitleOverlay(QWidget):
                 self._cloud_lbl.setToolTip(f"目前即時字幕使用遠端端點：{label}")
 
     def _on_toggle_clicked(self) -> None:
-        if self._busy:
+        if self._pending_action == "stop":
             return
-        is_stopping = bool(self._running or self._starting)
+        is_stopping = bool(self._running or self._starting or self._pending_action == "start")
         sig = self._live_endpoint_sig
         if not is_stopping and not sig:
             self._health_refresh_evt.set()
             self.action_error.emit("正在同步模型端點狀態，請稍候再按開始")
             return
+        self._action_gen += 1
+        gen = self._action_gen
+        self._pending_action = "stop" if is_stopping else "start"
         self._busy = True
-        self._toggle_btn.setEnabled(False)
-        target = "/v1/live/stop" if is_stopping else "/v1/live/start"
-        if not is_stopping:
+        if is_stopping:
+            self._toggle_btn.setText("停止中…")
+            self._toggle_btn.setEnabled(False)
+        else:
+            self._toggle_btn.setText("■ 取消")
+            self._toggle_btn.setEnabled(True)
             self._status_lbl.setText("預熱中…")
+        target = "/v1/live/stop" if is_stopping else "/v1/live/start"
 
         def _worker() -> None:
             try:
@@ -1285,6 +1341,8 @@ class SubtitleOverlay(QWidget):
                         resp = client.post(self._base_url + target)
                     else:
                         resp = client.post(self._base_url + target, json={"expected_endpoint_sig": sig})
+                    if gen != self._action_gen:
+                        return
                     if resp.status_code >= 400:
                         if resp.status_code == 409:
                             self._health_refresh_evt.set()
@@ -1297,9 +1355,10 @@ class SubtitleOverlay(QWidget):
                     else:
                         self.status_received.emit(resp.json())
             except Exception as exc:
-                self.action_error.emit(str(exc))
+                if gen == self._action_gen:
+                    self.action_error.emit(str(exc))
             finally:
-                self.action_finished.emit()
+                self.action_finished.emit(gen)
 
         threading.Thread(target=_worker, daemon=True, name="ui-action").start()
 

@@ -48,11 +48,17 @@
   function _normFilenameKey(name) {
     return String(name || "").normalize("NFC").toLowerCase();
   }
-  function _pickUniqueFilename(rawName, usedLower) {
+  function _splitFilename(rawName) {
     const base = String(rawName || "output.txt").trim() || "output.txt";
     const dot = base.lastIndexOf(".");
-    const stem = dot > 0 ? base.slice(0, dot) : base;
-    const ext = dot > 0 ? base.slice(dot) : "";
+    return {
+      base,
+      stem: dot > 0 ? base.slice(0, dot) : base,
+      ext: dot > 0 ? base.slice(dot) : ""
+    };
+  }
+  function _pickUniqueFilename(rawName, usedLower) {
+    const { base, stem, ext } = _splitFilename(rawName);
     let idx = 0;
     while (true) {
       const candidate = idx === 0 ? base : `${stem} (${idx})${ext}`;
@@ -63,6 +69,84 @@
       }
       idx++;
     }
+  }
+  function _exportTimestampTag() {
+    const d = new Date();
+    const pad = n => String(n).padStart(2, "0");
+    const rand = (crypto?.randomUUID
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 4)
+      : Math.floor(Math.random() * 0xffff).toString(16).padStart(4, "0"));
+    return `PrivateTranslator-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}-${rand}`;
+  }
+  async function _createUniqueExportSubdir(rootHandle) {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const cand = _exportTimestampTag();
+      let dirExists = false;
+      try {
+        await rootHandle.getDirectoryHandle(cand, { create: false });
+        dirExists = true;
+      } catch (err) {
+        if (!(err && err.name === "NotFoundError")) {
+          if (err && err.name === "TypeMismatchError") dirExists = true;
+          else throw err;
+        }
+      }
+      if (dirExists) continue;
+      let fileExists = false;
+      if (typeof rootHandle.getFileHandle === "function") {
+        try {
+          await rootHandle.getFileHandle(cand, { create: false });
+          fileExists = true;
+        } catch (err) {
+          if (!(err && err.name === "NotFoundError")) {
+            if (err && err.name === "TypeMismatchError") fileExists = true;
+            else throw err;
+          }
+        }
+      }
+      if (fileExists) continue;
+      const sub = await rootHandle.getDirectoryHandle(cand, { create: true });
+      return { handle: sub, name: cand };
+    }
+    throw new Error("無法建立不重複的匯出子資料夾");
+  }
+  async function _allocateUniqueFileHandle(targetDir, rawName, usedLower) {
+    const { base, stem, ext } = _splitFilename(rawName);
+    for (let idx = 0; idx <= 500; idx++) {
+      const candidate = idx === 0 ? base : `${stem} (${idx})${ext}`;
+      const key = _normFilenameKey(candidate);
+      if (usedLower.has(key)) continue;
+
+      let occupied = false;
+      try {
+        await targetDir.getFileHandle(candidate, { create: false });
+        occupied = true;
+      } catch (err) {
+        if (err && err.name === "TypeMismatchError") {
+          occupied = true;
+        } else if (!(err && err.name === "NotFoundError")) {
+          throw err;
+        }
+      }
+      if (!occupied && typeof targetDir.getDirectoryHandle === "function") {
+        try {
+          await targetDir.getDirectoryHandle(candidate, { create: false });
+          occupied = true;
+        } catch (err) {
+          if (!(err && (err.name === "NotFoundError" || err.name === "TypeMismatchError"))) {
+            throw err;
+          }
+        }
+      }
+      if (occupied) {
+        usedLower.add(key);
+        continue;
+      }
+      const handle = await targetDir.getFileHandle(candidate, { create: true });
+      usedLower.add(key);
+      return { name: candidate, handle };
+    }
+    throw new Error("找不到可用的不重複檔名：" + base);
   }
   async function saveBlobWithPicker(blob, suggestedName) {
     let handle = null;
@@ -802,7 +886,47 @@
   let lastInstanceId = "";
   let jobsFetchSeq = 0;
   let jobsFetchInFlight = false;
+  let overlayPrefsSeq = 0;
   let fileUploadProgressText = "";
+  let fileSavingBatch = false;
+  const CONFIRMED_JOB_STATUSES = new Set(["queued", "running", "completed", "completed_with_errors"]);
+  const PENDING_UPLOAD_STATUSES = new Set(["uploading", "cancelling"]);
+  const FAILED_JOB_STATUSES = new Set(["failed", "cancelled"]);
+
+  function _pickedFileKey(f) {
+    return `${f.name}|${f.size}|${f.lastModified}`;
+  }
+  function _mergePickedFiles(baseList, extraList, cap = 20) {
+    const out = [];
+    const seen = new Set();
+    let skippedDup = 0;
+    let droppedNew = 0;
+    for (const f of baseList || []) {
+      const k = _pickedFileKey(f);
+      if (seen.has(k)) { skippedDup++; continue; }
+      seen.add(k);
+      out.push(f);
+    }
+    for (const f of extraList || []) {
+      const k = _pickedFileKey(f);
+      if (seen.has(k)) { skippedDup++; continue; }
+      if (out.length >= cap) { droppedNew++; continue; }
+      seen.add(k);
+      out.push(f);
+    }
+    return { files: out, skippedDup, droppedNew };
+  }
+  function invalidateJobRequests(resetOverlaySync = true) {
+    ++jobsFetchSeq;
+    jobsFetchInFlight = false;
+    recoveredJobs = false;
+    clearTimeout(jobPollTimer);
+    jobPollTimer = null;
+    if (resetOverlaySync) {
+      ++overlayPrefsSeq;
+      syncedOverlayPrefs = false;
+    }
+  }
 
   function globalBusyMode() {
     if (activeJob?.status === "cancelling") return "cancelling";
@@ -1276,10 +1400,11 @@
     }
     if ($("fileSaveAllDir")) {
       const totalOutputs = jobsList.reduce((acc, j) => acc + ((j.outputs || []).length), 0);
-      const showSaveAll = totalOutputs > 0;
+      const showSaveAll = totalOutputs > 0 || fileSavingBatch;
       $("fileSaveAllDir").hidden = !showSaveAll;
-      $("fileSaveAllDir").disabled = !showSaveAll;
-      if (showSaveAll) $("fileSaveAllDir").textContent = `儲存全部成品（${totalOutputs}）`;
+      $("fileSaveAllDir").disabled = !showSaveAll || fileSavingBatch;
+      if (fileSavingBatch) $("fileSaveAllDir").textContent = "儲存中…";
+      else if (totalOutputs > 0) $("fileSaveAllDir").textContent = `儲存全部成品（${totalOutputs}）`;
     }
   }
 
@@ -1624,10 +1749,11 @@
       return;
     }
     const seq = ++jobsFetchSeq;
+    const reqInstanceId = lastInstanceId;
     jobsFetchInFlight = true;
     try {
       const data = await kernel.listJobs();
-      if (seq !== jobsFetchSeq || !available()) return;
+      if (seq !== jobsFetchSeq || !available() || (reqInstanceId && lastInstanceId && reqInstanceId !== lastInstanceId)) return;
       recoveredJobs = true;
       jobsList = Array.isArray(data.jobs) ? data.jobs : [];
       activeJob = jobsList.find(j => ACTIVE_JOB_STATUSES.has(j.status)) || null;
@@ -1640,7 +1766,7 @@
         controls();
       }
     } catch (err) {
-      if (seq === jobsFetchSeq && available() && _hasActiveServerJobs()) {
+      if (seq === jobsFetchSeq && available() && (!reqInstanceId || !lastInstanceId || reqInstanceId === lastInstanceId) && _hasActiveServerJobs()) {
         clearTimeout(jobPollTimer);
         jobPollTimer = setTimeout(() => refreshJobsNow(), 2000);
       }
@@ -1669,8 +1795,11 @@
 
   async function maybeSyncOverlayPrefs() {
     if (syncedOverlayPrefs || file || !available() || typeof kernel.getOverlayPrefs !== "function") return;
+    const pSeq = ++overlayPrefsSeq;
+    const reqInstanceId = lastInstanceId;
     try {
       const prefs = await kernel.getOverlayPrefs();
+      if (pSeq !== overlayPrefsSeq || !available() || (reqInstanceId && lastInstanceId && reqInstanceId !== lastInstanceId)) return;
       if (prefs && typeof prefs === "object") {
         syncedOverlayPrefs = true;
         if (prefs.style === "cinema" || prefs.style === "card") subStyle = prefs.style;
@@ -1709,6 +1838,32 @@
     $("fileDrop").classList.remove("drag");
     pickFiles(event.dataTransfer?.files);
   };
+
+  async function _reconcileTimedOutUpload(reqId) {
+    let lastMatched = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const check = await kernel.listJobs();
+        const matched = (check.jobs || []).find(j => j.client_request_id === reqId) || null;
+        if (!matched) return { outcome: "unconfirmed", job: null };
+        lastMatched = matched;
+        if (CONFIRMED_JOB_STATUSES.has(matched.status)) {
+          return { outcome: "confirmed", job: matched };
+        }
+        if (FAILED_JOB_STATUSES.has(matched.status)) {
+          return { outcome: "failed", job: matched };
+        }
+        if (PENDING_UPLOAD_STATUSES.has(matched.status) && attempt < 2) {
+          await new Promise(resolve => setTimeout(resolve, 400));
+          continue;
+        }
+        return { outcome: "unconfirmed", job: matched };
+      } catch {
+        return { outcome: "unconfirmed", job: lastMatched };
+      }
+    }
+    return { outcome: "unconfirmed", job: lastMatched };
+  }
 
   $("fileStart").onclick = async () => {
     if (!pickedFiles.length || fileUploading) return;
@@ -1770,17 +1925,22 @@
         } catch (err) {
           if (err.aborted) break;
           if (err.timedOut && typeof kernel.listJobs === "function") {
-            try {
-              const check = await kernel.listJobs();
-              const matched = (check.jobs || []).find(j => j.client_request_id === reqId);
-              if (matched) {
-                const rIdx = remaining.indexOf(f);
-                if (rIdx >= 0) remaining.splice(rIdx, 1);
-                queuedOk++;
-                await refreshJobsNow();
-                continue;
-              }
-            } catch { /* ignore reconcile failure */ }
+            const rec = await _reconcileTimedOutUpload(reqId);
+            if (rec.outcome === "confirmed") {
+              const rIdx = remaining.indexOf(f);
+              if (rIdx >= 0) remaining.splice(rIdx, 1);
+              queuedOk++;
+              await refreshJobsNow();
+              continue;
+            }
+            if (rec.outcome === "failed") {
+              const label = rec.job?.status === "cancelled" ? "已取消" : "失敗";
+              const detail = rec.job?.error ? `（${rec.job.error}）` : "";
+              errs.push(`${f.name}：上傳${label}${detail}，已保留供重試`);
+              continue;
+            }
+            errs.push(`${f.name}：上傳逾時且伺服器狀態未確認，請先確認任務清單避免重複提交`);
+            continue;
           }
           if (err.status === 409 && /其他視窗變更/.test(err.message || "")) {
             kernel.retry();
@@ -1800,8 +1960,12 @@
       fileUploadProgressText = "";
       fileUploadAbort = null;
       if (remaining.length > 0) {
-        pickedFiles = remaining.concat(pickedFiles);
+        const merged = _mergePickedFiles(remaining, pickedFiles, 20);
+        pickedFiles = merged.files;
         pickedFile = pickedFiles[0] || null;
+        if (merged.droppedNew > 0) {
+          toast(`待重試與新加入檔案合計超過 20 件，已保留未提交檔案並略過 ${merged.droppedNew} 個新檔`);
+        }
       }
       renderPickedFiles();
       await refreshJobsNow();
@@ -1831,6 +1995,7 @@
 
   if ($("fileSaveAllDir")) {
     $("fileSaveAllDir").onclick = async () => {
+      if (fileSavingBatch) return;
       const allOuts = [];
       for (const job of jobsList) {
         for (const out of job.outputs || []) allOuts.push(out);
@@ -1848,44 +2013,70 @@
         toast("無法開啟資料夾選擇器：" + (err.message || err));
         return;
       }
-      const usedLower = new Set();
-      try {
-        if (typeof dirHandle.entries === "function") {
-          for await (const [entryName] of dirHandle.entries()) {
-            usedLower.add(_normFilenameKey(entryName));
-          }
-        } else if (typeof dirHandle.values === "function") {
-          for await (const entry of dirHandle.values()) {
-            if (entry?.name) usedLower.add(_normFilenameKey(entry.name));
-          }
-        }
-      } catch (err) {
-        showFileError("無法讀取目的資料夾既有檔案清單，已取消批次寫入以保護原檔：" + (err?.message || err));
+      if (typeof dirHandle.entries !== "function" && typeof dirHandle.values !== "function") {
+        showFileError("無法列舉目的資料夾既有檔案，已取消批次寫入以保護原檔。");
         return;
       }
-      let savedCount = 0;
-      const errors = [];
-      for (const out of allOuts) {
-        const name = _pickUniqueFilename(out.filename || "output.txt", usedLower);
-        let w = null;
-        try {
-          const resp = await fetch(out.url, { cache: "no-store", mode: "same-origin" });
-          if (!resp.ok) throw new Error("HTTP " + resp.status);
-          const blob = await resp.blob();
-          const fh = await dirHandle.getFileHandle(name, { create: true });
-          w = await fh.createWritable();
-          await w.write(blob);
-          await w.close();
-          savedCount++;
-        } catch (err) {
-          if (w && typeof w.abort === "function") {
-            try { await w.abort(); } catch { /* ignore */ }
-          }
-          errors.push(`${name}: ${err.message || err}`);
+
+      fileSavingBatch = true;
+      syncFileAvailability();
+      try {
+        let targetDir = dirHandle;
+        let displayFolder = dirHandle.name || "所選資料夾";
+        if (typeof dirHandle.getDirectoryHandle === "function") {
+          const sub = await _createUniqueExportSubdir(dirHandle);
+          targetDir = sub.handle;
+          displayFolder = `${displayFolder}/${sub.name}`;
         }
+
+        const usedLower = new Set();
+        try {
+          if (typeof targetDir.entries === "function") {
+            for await (const [entryName] of targetDir.entries()) {
+              usedLower.add(_normFilenameKey(entryName));
+            }
+          } else if (typeof targetDir.values === "function") {
+            for await (const entry of targetDir.values()) {
+              if (entry?.name) usedLower.add(_normFilenameKey(entry.name));
+            }
+          }
+        } catch (err) {
+          showFileError("無法讀取目的資料夾既有檔案清單，已取消批次寫入以保護原檔：" + (err?.message || err));
+          return;
+        }
+
+        let savedCount = 0;
+        const errors = [];
+        for (const out of allOuts) {
+          const rawName = out.filename || "output.txt";
+          let w = null;
+          let finalName = rawName;
+          try {
+            // Fetch content BEFORE allocating the native file handle to minimize TOCTOU window.
+            const resp = await fetch(out.url, { cache: "no-store", mode: "same-origin" });
+            if (!resp.ok) throw new Error("HTTP " + resp.status);
+            const blob = await resp.blob();
+            const alloc = await _allocateUniqueFileHandle(targetDir, rawName, usedLower);
+            finalName = alloc.name;
+            w = await alloc.handle.createWritable();
+            await w.write(blob);
+            await w.close();
+            savedCount++;
+          } catch (err) {
+            if (w && typeof w.abort === "function") {
+              try { await w.abort(); } catch { /* ignore */ }
+            }
+            errors.push(`${finalName}: ${err.message || err}`);
+          }
+        }
+        if (savedCount > 0) toast(`已將 ${savedCount} 個成品存至「${displayFolder}」`);
+        if (errors.length) showFileError("部分檔案儲存失敗：" + errors.join("　"));
+      } catch (err) {
+        showFileError("批次儲存失敗：" + (err?.message || err));
+      } finally {
+        fileSavingBatch = false;
+        syncFileAvailability();
       }
-      if (savedCount > 0) toast(`已將 ${savedCount} 個成品存至「${dirHandle.name}」`);
-      if (errors.length) showFileError("部分檔案儲存失敗：" + errors.join("　"));
     };
   }
 
@@ -1955,10 +2146,7 @@
       ({ api, ws } = connection);
       if (api !== "online") {
         health = null;
-        clearTimeout(jobPollTimer);
-        jobPollTimer = null;
-        recoveredJobs = false;
-        syncedOverlayPrefs = false;
+        invalidateJobRequests(true);
       }
       controls();
       if (typeof syncPerfDock === "function") syncPerfDock();
@@ -1977,12 +2165,11 @@
       health = snapshot;
       if (snapshot?.instance_id) {
         if (lastInstanceId && snapshot.instance_id !== lastInstanceId) {
+          invalidateJobRequests(true);
           jobsList = [];
           activeJob = null;
           expandedJobs.clear();
           jobCardCache.clear();
-          recoveredJobs = false;
-          syncedOverlayPrefs = false;
           renderJobGrid();
         }
         lastInstanceId = snapshot.instance_id;
@@ -2551,6 +2738,7 @@
   });
   window.addEventListener("pagehide", () => {
     stopPerfPolling();
+    invalidateJobRequests(true);
     kernel.disconnect();
   });
   window.addEventListener("pageshow", event => {

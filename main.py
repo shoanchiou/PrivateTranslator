@@ -173,6 +173,7 @@ class ApplicationController(QObject):
     quit_requested = Signal()
     set_click_through_requested = Signal(bool)
     apply_overlay_prefs_requested = Signal(dict)
+    apply_overlay_prefs_sync_requested = Signal(dict, object)
     tray_message_requested = Signal(str, str, object)
 
     def __init__(
@@ -199,6 +200,7 @@ class ApplicationController(QObject):
         self.quit_requested.connect(self.request_quit)
         self.set_click_through_requested.connect(self._on_set_click_through)
         self.apply_overlay_prefs_requested.connect(self._on_apply_overlay_prefs)
+        self.apply_overlay_prefs_sync_requested.connect(self._on_apply_overlay_prefs_sync)
         self.tray_message_requested.connect(self._show_tray_message)
 
         overlay.visibility_changed.connect(self._on_visibility_changed)
@@ -253,6 +255,16 @@ class ApplicationController(QObject):
         self._tray.show()
 
         def _apply_prefs_cb(prefs: dict) -> dict:
+            from PySide6.QtCore import QThread
+
+            if "click_through" in prefs:
+                if QThread.currentThread() == self._qt_app.thread():
+                    self._on_apply_overlay_prefs(dict(prefs))
+                    return dict(self._prefs_snapshot)
+                done_evt = threading.Event()
+                self.apply_overlay_prefs_sync_requested.emit(dict(prefs), done_evt)
+                done_evt.wait(timeout=1.5)
+                return dict(self._prefs_snapshot)
             merged = dict(self._prefs_snapshot)
             merged.update(prefs)
             self._prefs_snapshot = merged
@@ -385,6 +397,13 @@ class ApplicationController(QObject):
     def _on_apply_overlay_prefs(self, prefs: dict) -> None:
         if hasattr(self._overlay, "apply_prefs"):
             self._prefs_snapshot = self._overlay.apply_prefs(prefs, persist=False)
+
+    def _on_apply_overlay_prefs_sync(self, prefs: dict, done_evt: object) -> None:
+        try:
+            self._on_apply_overlay_prefs(prefs)
+        finally:
+            if hasattr(done_evt, "set"):
+                done_evt.set()
 
     def _on_visibility_changed(self, visible: bool) -> None:
         self._overlay_visible = bool(visible)
