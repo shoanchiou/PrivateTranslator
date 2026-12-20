@@ -1,0 +1,11 @@
+PyAudioWPatch
+soxr
+numpy
+onnxruntime
+sherpa-onnx
+faster-whisper
+httpx
+opencc-python-reimplemented
+fastapi
+uvicorn[standard]
+PySide6-Essentials

@@ -1,0 +1,577 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>即時字幕 · PrivateTranslator</title>
+<script defer src="./kernel.js"></script>
+<script defer src="./app.js"></script>
+<style>
+:root {
+  --ink:#202327; --muted:#636b75; --line:#e3e6e9; --accent:#db482e;
+  font:15px/1.5 "Segoe UI","Microsoft JhengHei UI","PingFang TC",sans-serif;
+  color:var(--ink); background:#f6f7f8;
+}
+* { box-sizing:border-box }
+[hidden] { display:none!important }
+body,h1,h2 { margin:0 }
+button,input { font:inherit; color:inherit }
+button,.row,.tools,.outline { display:flex; align-items:center; gap:8px }
+button {
+  cursor:pointer; border:none; background:none; padding:0 8px;
+  justify-content:center; border-radius:7px; min-height:34px; font-weight:500;
+}
+button:hover:not(:disabled) { background:#eef0f2 }
+button:disabled { cursor:default; opacity:.52 }
+:focus-visible { outline:3px solid #307bd1; outline-offset:2px }
+svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.8;
+  stroke-linecap:round; stroke-linejoin:round; flex:none; pointer-events:none }
+.sprites { position:absolute; width:0; height:0 }
+.outline,.search { border:1px solid #dce0e4; border-radius:7px; padding:0 12px; font-size:14px; height:36px }
+.spread { justify-content:space-between }
+header { background:white; border-bottom:1px solid var(--line) }
+.wrap { width:min(90%,1360px); margin:auto }
+header .wrap { height:64px; white-space:nowrap }
+.brand { font:700 20px "Segoe UI",sans-serif; letter-spacing:-.75px; gap:10px }
+.logo { width:35px; height:35px; color:var(--accent); stroke:none }
+h1 { font-size:16px; font-weight:600; padding-left:22px; margin-left:14px; border-left:1px solid #d8dbdf }
+h1 svg { width:21px; height:21px; color:var(--accent) }
+#connection,#status { gap:8px; font-size:14px; color:var(--muted) }
+.dot::before { content:""; display:block; width:8px; height:8px; border-radius:50%; background:#a3aab2 }
+[data-state=ok]::before,[data-state=live]::before { background:#20a674 }
+[data-state=error]::before { background:var(--accent) }
+[data-state=pending]::before { background:#d98a2c }
+#help { margin-left:10px; background:#fafbfc }
+#help:hover { background:#eff1f3; border-color:#c9ced4 }
+#help:active { background:#e3e7eb }
+main { padding:28px 0 36px }
+.top { display:grid; grid-template-columns:minmax(0,2fr) minmax(320px,1fr); gap:22px }
+#preview {
+  position:relative; overflow:hidden; border-radius:12px; aspect-ratio:2.1; width:100%; min-height:100%;
+  background:linear-gradient(transparent 43%,rgba(6,10,15,.64)),#283842 url("./coast.jpg") center 60%/cover;
+  color:white; --size:32px;
+}
+#preview.real { background:#181d23 }
+#preview:fullscreen { aspect-ratio:auto; height:100%; border-radius:0 }
+.overlays { position:absolute; top:16px; left:17px; right:17px }
+.overlays>* { background:#10171eb3; font-size:13px; border-radius:7px; padding:0 10px; height:32px }
+.overlays button:hover:not(:disabled) { background:#111a }
+#previewLabel::before { background:white; width:6px; height:6px }
+#resume { margin-left:auto }
+#fullscreen { width:34px; padding:0 }
+#fullscreen svg { width:20px; height:20px }
+.subtitles {
+  position:absolute; inset:60px 4% 10%; overflow:auto; text-align:center; display:flex; flex-direction:column;
+  text-shadow:0 2px 4px #000c,0 0 2px #000,0 0 12px #0009;
+  overflow-wrap:anywhere; line-height:1.35; text-wrap:balance; scrollbar-width:thin;
+}
+.subtitles>* { flex:none }
+.subtitles::before { content:""; margin-top:auto }
+#preview.real:not(:fullscreen) .subtitles { bottom:60px }
+#preview.real:not(:fullscreen) .subtitles::after { content:""; margin-bottom:auto }
+#original { font:500 max(15px,calc(var(--size)*.6))/1.5 "Yu Gothic UI","Meiryo",sans-serif; margin-bottom:6px }
+#original:empty { display:none }
+#translated { font-size:var(--size); font-weight:700; letter-spacing:.025em }
+.panel { border-radius:12px; background:white; border:1px solid var(--line); box-shadow:0 1px 2px #18233106 }
+.controls {
+  display:flex; flex-direction:column; justify-content:space-between; gap:13px;
+  padding:clamp(19px,1.75vw,26px);
+}
+h2 { font-size:18px; letter-spacing:.02em }
+.source,.language { gap:10px }
+.controls svg { width:19px; height:19px; color:#545d68 }
+.controls,.source,#device { min-width:0 }
+#device { white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+#meter {
+  margin-top:11px; height:7px; background:linear-gradient(to right,#22a779 var(--level,0%),#e6e9ec 0);
+  mask:repeating-linear-gradient(to right,#000 0 calc(2.5% - 2px),transparent 0 2.5%);
+}
+.language { border-bottom:1px solid var(--line); padding-bottom:clamp(14px,1.4vw,21px) }
+.language svg+svg { margin:0 4px; color:#85909b }
+#showOriginal {
+  appearance:none; margin:0; width:40px; height:23px; padding:3px; cursor:pointer;
+  border-radius:20px; background:#acb2ba;
+}
+#showOriginal::after { content:""; display:block; width:17px; height:17px; border-radius:50%; background:white; box-shadow:0 1px 3px #0002 }
+#showOriginal:checked { background:var(--accent) }
+#showOriginal:checked::after { transform:translateX(17px) }
+#showOriginal:hover { box-shadow:0 0 0 4px #66708516 }
+#showOriginal:active { box-shadow:0 0 0 4px #66708526; filter:brightness(.88) }
+.stepper { border:1px solid #dce0e4; border-radius:7px; gap:0; font-variant-numeric:tabular-nums }
+.stepper button { width:40px; font-size:14px }
+#size { text-align:center; min-width:42px; border-inline:1px solid var(--line); font-weight:600 }
+#start,.primary { color:white; background:#cb4028; font-weight:600 }
+#start { height:46px; font-size:16px; border-radius:8px }
+#start svg { color:white; fill:white; stroke:none }
+#start[data-state=live] .play,#start:not([data-state=live]) .stop { display:none }
+#start:hover:not(:disabled),.primary:hover:not(:disabled) { background:#b83822 }
+#start:active:not(:disabled),.primary:active:not(:disabled) { background:#a6311d }
+.history { margin-top:22px }
+.toolbar { padding:18px 24px; gap:12px; flex-wrap:wrap }
+#count { font:600 13px/22px "Segoe UI",sans-serif; color:var(--muted); background:#f0f2f4; padding:0 8px; border-radius:12px }
+.tools { gap:10px }
+.search { color:var(--muted); padding:0 10px; width:225px }
+.search:focus-within { border-color:#307bd1 }
+#search { width:100%; background:none; color:var(--ink); border:none; outline:none; min-width:0; padding:0 }
+#more { padding:0 9px }
+#export svg:last-child { width:14px }
+.dropdown { position:relative }
+.menu { position:absolute; top:calc(100% + 5px); right:0; z-index:2; min-width:138px;
+  padding:5px; background:white; box-shadow:0 6px 20px #2430431a; border:1px solid var(--line); border-radius:9px }
+.menu button { font-size:14px; width:100%; justify-content:flex-start }
+#clear { color:#b63920 }
+.table-wrap { overflow:auto; max-height:55vh; border-radius:0 0 12px 12px }
+table { width:100%; border-collapse:collapse; table-layout:fixed; text-align:left }
+th,td { padding:13px 12px; overflow-wrap:anywhere; border-top:1px solid var(--line) }
+th { position:sticky; top:0; background:#f8f9fa; color:var(--muted); font-weight:500; font-size:13px; padding-block:10px }
+:is(th,td):first-child { width:16%; padding-left:24px }
+:is(th,td):last-child { width:65px }
+td:first-child { font:14px Consolas,monospace; color:var(--muted) }
+td:nth-child(2) { color:#565f69 }
+td button { color:var(--muted) }
+tbody tr { cursor:pointer }
+tbody tr:hover { background:#f7f8f9 }
+tbody tr.selected { background:#fff3ee; box-shadow:inset 3px 0 var(--accent) }
+tbody tr:focus-visible { outline-offset:-3px }
+#empty { border-top:1px solid var(--line); min-height:clamp(118px,19vh,220px); justify-content:center; color:var(--muted); gap:16px }
+#sample { font-size:13px; min-height:30px; height:31px; color:var(--ink) }
+#notice { padding:9px 16px; background:#fff5ec; border:1px solid #efdaca; color:#91391d; border-radius:9px; margin-bottom:16px; font-size:14px }
+#message,#details { overflow-wrap:anywhere; white-space:pre-line }
+#retry { flex:none; background:white }
+#toast { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); background:#202327; color:white; border-radius:8px; padding:10px 18px; z-index:3 }
+dialog { width:min(460px,92%); border:0; border-radius:14px; color:inherit; padding:24px; overscroll-behavior:contain }
+dialog::backdrop { background:#10182366 }
+dialog form { justify-content:end; margin-top:22px }
+dialog p,dialog ol,#details { color:#505862; line-height:1.75; margin:16px 0 0 }
+ol { padding-left:22px }
+li+li { margin-top:8px }
+dialog button { padding-inline:16px }
+#session { color:inherit; background:white; font:inherit; max-width:min(36vw,210px) }
+.credit { font-size:12px; color:var(--muted) }
+.credit a { color:inherit; text-underline-offset:3px }
+dl { display:grid; grid-template-columns:1fr 2fr; gap:8px }
+dd { margin:0; text-align:right }
+.tabs { display:flex; align-items:center; gap:4px; margin-left:18px; padding-left:18px; border-left:1px solid #d8dbdf }
+.tab { height:36px; padding:0 12px; font-size:14px; font-weight:600; color:var(--muted); border-radius:8px }
+.tab[aria-selected=true] { color:var(--accent); background:#fff2ee }
+.tab svg { width:17px; height:17px }
+#openGlossary { margin-left:6px; background:#fafbfc }
+.tr-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:22px }
+.tr-pane { padding:clamp(18px,1.75vw,24px); display:flex; flex-direction:column; gap:14px }
+.tr-textarea {
+  width:100%; min-height:280px; resize:vertical; border:1px solid #dce0e4; border-radius:9px;
+  padding:14px; font:15px/1.65 "Yu Gothic UI","Microsoft JhengHei UI",sans-serif; color:var(--ink); background:#fcfcfd;
+}
+.tr-textarea:focus { outline:none; border-color:#307bd1; background:white }
+.tr-opts { display:flex; align-items:center; gap:12px; flex-wrap:wrap; font-size:14px }
+.tr-opts select { height:36px; border:1px solid #dce0e4; border-radius:7px; padding:0 10px; background:white; font:inherit }
+.tr-toggle { display:flex; align-items:center; gap:6px; cursor:pointer; user-select:none }
+.tr-meta { font-size:13px; color:var(--muted) }
+.tr-hint { padding:9px 12px; border-radius:8px; background:#fff5ec; border:1px solid #efdaca; color:#91391d; font-size:13px }
+.tr-lines { display:flex; flex-direction:column; gap:10px; max-height:420px; overflow:auto }
+.tr-line { border:1px solid var(--line); border-radius:9px; padding:10px 12px; background:#fafbfc; display:flex; flex-direction:column; gap:4px }
+.tr-line-ja { font:13px/1.5 "Yu Gothic UI","Meiryo",sans-serif; color:#565f69; overflow-wrap:anywhere }
+.tr-line-zh { font-size:15px; line-height:1.55; color:var(--ink); overflow-wrap:anywhere }
+.tr-line-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:2px }
+.tr-line-bar button { min-height:26px; font-size:12px; padding:0 8px }
+.tr-warn { font-size:12px; color:#b45309 }
+#glossaryDialog { width:min(560px,94%) }
+.gloss-add { display:grid; grid-template-columns:1fr 1fr auto; gap:8px; margin-top:14px }
+.gloss-add input { height:36px; border:1px solid #dce0e4; border-radius:7px; padding:0 10px }
+.gloss-list { margin-top:14px; max-height:320px; overflow:auto; border:1px solid var(--line); border-radius:9px }
+.gloss-row { display:grid; grid-template-columns:1fr 1fr auto; gap:8px; align-items:center; padding:8px 10px; border-top:1px solid var(--line); font-size:14px }
+.gloss-row:first-child { border-top:none }
+.gloss-empty { padding:20px; text-align:center; color:var(--muted); font-size:14px }
+.file-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.25fr); gap:22px }
+.dropzone {
+  border:2px dashed #cfd5dc; border-radius:12px; padding:32px 20px; text-align:center;
+  background:#fafbfc; cursor:pointer; display:flex; flex-direction:column; align-items:center; gap:8px;
+  transition:border-color .15s, background .15s;
+}
+.dropzone:hover,.dropzone.drag { border-color:var(--accent); background:#fff6f3 }
+.dropzone svg { width:34px; height:34px; color:var(--accent) }
+.dropzone strong { font-size:15px }
+.dropzone span { font-size:13px; color:var(--muted) }
+.file-picked { padding:10px 12px; border:1px solid var(--line); border-radius:8px; background:#f8f9fa; font-size:13px; display:flex; justify-content:space-between; gap:8px; align-items:center }
+.file-picked-name { font-weight:600; overflow-wrap:anywhere }
+.progress-track { width:100%; height:10px; border-radius:999px; background:#e8ecef; overflow:hidden }
+.progress-fill { height:100%; width:0%; background:var(--accent); border-radius:999px; transition:width .25s ease }
+.progress-fill.indeterminate { width:35%; animation:slide 1.2s infinite ease-in-out }
+@keyframes slide { 0% { transform:translateX(-110%) } 100% { transform:translateX(300%) } }
+.file-outputs { display:flex; flex-wrap:wrap; gap:8px }
+.file-outputs a {
+  display:inline-flex; align-items:center; gap:6px; height:36px; padding:0 12px;
+  border:1px solid #dce0e4; border-radius:7px; font-size:13px; font-weight:600;
+  color:var(--ink); text-decoration:none; background:#fff;
+}
+.file-outputs a:hover { background:#eef0f2; border-color:#c4cad1 }
+.file-preview-bar { gap:8px; align-items:center }
+.file-preview-toggle { min-height:28px; height:28px; padding:0 10px; font-size:12px; gap:4px; color:var(--muted) }
+.file-preview-toggle:hover:not(:disabled) { color:var(--ink) }
+.file-preview-toggle .chevron { width:14px; height:14px; transition:transform .16s ease }
+.file-preview-toggle[aria-expanded=true] .chevron { transform:rotate(180deg) }
+.file-preview { max-height:360px; overflow:auto; border:1px solid var(--line); border-radius:9px }
+.file-preview.expanded { max-height:70vh }
+.file-preview table { table-layout:fixed }
+.file-preview :is(th,td):first-child { width:92px; padding-left:12px }
+.file-preview :is(th,td):last-child { width:auto }
+.file-preview-more { width:100%; height:34px; font-size:13px; color:var(--muted) }
+.file-err-tag { color:#b45309; font-size:12px; display:block; margin-top:2px }
+@media(max-width:900px) {
+  .tr-grid,.file-grid { grid-template-columns:100% }
+  .tabs { margin-left:8px; padding-left:8px }
+}
+@media(max-width:1050px) {
+  .wrap { width:94% }
+  .top { gap:16px }
+  #preview:not(:fullscreen) { aspect-ratio:auto }
+}
+@media(max-width:820px) {
+  .top { grid-template-columns:100% }
+  #preview:not(:fullscreen) { aspect-ratio:2; min-height:230px }
+  h1.row { display:none }
+  main { padding-top:16px }
+  .toolbar { padding:16px }
+  .history { margin-top:16px }
+  .tools { flex:auto }
+  .search { flex:auto; width:100px }
+  :is(th,td):first-child { width:107px; padding-left:12px }
+  :is(th,td):last-child { width:48px; padding:4px }
+}
+@media(max-width:560px) {
+  #preview.real:not(:fullscreen) { min-height:275px }
+  #preview.real:not(:fullscreen) .subtitles { inset:52px 4% 18px }
+  .brand { font-size:16px; gap:6px }
+  .logo { width:29px; height:29px }
+  #help { padding:0 7px; margin:0 }
+  #help span { display:none }
+  #connection { padding:0; font-size:12px; gap:4px }
+  #preview:not(:fullscreen) #translated { font-size:calc(var(--size)*.72) }
+  .overlays { top:10px; left:10px; right:10px }
+  #original { font-size:16px }
+  .tools { width:100%; gap:6px }
+  th,td { padding:8px 5px; font-size:13px }
+  td:first-child { font-size:12px }
+  :is(th,td):first-child { width:79px; padding-left:8px }
+}
+@media(max-width:360px) {
+  .brand { font-size:14px; gap:4px }
+  .logo { width:25px; height:25px }
+  header .wrap>.row { gap:4px }
+  #help { padding:0 5px }
+  #connectionText { max-width:31vw; overflow:hidden; text-overflow:ellipsis }
+}
+</style>
+</head>
+<body>
+<svg class="sprites" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-copy" viewBox="0 0 24 24">
+    <rect x="8" y="8" width="13" height="13" rx="2"/>
+    <path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/>
+  </symbol>
+</svg>
+<header>
+  <div class="wrap row spread">
+    <div class="row">
+      <div class="brand row" translate="no">
+        <svg class="logo" viewBox="0 0 36 36" aria-hidden="true">
+          <rect width="36" height="36" rx="10" fill="currentColor"/>
+          <path d="M10 9h16q3 0 3 3v10q0 3-3 3H16l-6 4v-4q-3 0-3-3V12q0-3 3-3" fill="white"/>
+          <path d="M12 15h12m-12 5h3m4 0h5" stroke="currentColor" stroke-width="2.4"/>
+        </svg>PrivateTranslator
+      </div>
+      <nav class="tabs" role="tablist" aria-label="功能切換">
+        <button id="tabLive" class="tab" role="tab" aria-selected="true" aria-controls="liveView">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 10v4m5-8v12m5-15v18m5-14v10m5-7v4" stroke-width="2.2"/></svg>
+          即時字幕
+        </button>
+        <button id="tabTranslate" class="tab" role="tab" aria-selected="false" aria-controls="translateView">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h10M9 3v2m4 0c-1 5-4 9-8 11m2-7c2 3 4 5 7 6m2 4 3-7 3 7m-5-2h4"/></svg>
+          文字精翻
+        </button>
+        <button id="tabFiles" class="tab" role="tab" aria-selected="false" aria-controls="filesView">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg>
+          檔案翻譯
+        </button>
+      </nav>
+    </div>
+    <div class="row">
+      <button id="connection" class="dot" title="查看系統診斷" aria-haspopup="dialog"><span id="connectionText">尚未連線</span></button>
+      <button id="showOverlayBtn" class="outline" type="button" title="顯示桌面字幕浮窗">顯示浮窗</button>
+      <button id="openGlossary" class="outline" aria-haspopup="dialog">術語表</button>
+      <button id="help" class="outline" aria-label="使用說明" aria-haspopup="dialog">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M9.3 9a2.8 2.8 0 1 1 4.4 2.4c-1 .7-1.7 1-1.7 2.2M12 17h.01"/></svg>
+        <span>使用說明</span>
+      </button>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <div id="notice" class="row spread" role="status" hidden>
+    <span id="message"></span><button id="retry" class="outline">重試</button>
+  </div>
+  <div id="liveView">
+  <div class="top">
+    <section id="preview" aria-label="字幕預覽">
+      <div class="overlays row spread">
+        <span id="previewLabel" class="dot row">字幕範例</span>
+        <button id="resume" hidden>返回即時</button>
+        <button id="fullscreen" aria-label="全螢幕" title="全螢幕">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg>
+        </button>
+      </div>
+      <div class="subtitles" translate="no" aria-live="polite" aria-atomic="true">
+        <div id="original" lang="ja">次の駅で、海を見に行こう。</div>
+        <div id="translated">下一站，一起去看海吧。</div>
+      </div>
+    </section>
+    <section class="panel controls" aria-labelledby="controlsTitle">
+      <div class="row spread">
+        <h2 id="controlsTitle">收音控制</h2><span id="status" class="row dot" role="status">待機</span>
+      </div>
+      <div>
+        <div class="source row">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3zM16 9a4 4 0 0 1 0 6m3-9a8 8 0 0 1 0 12"/></svg>
+          <span id="device">系統播放音訊</span>
+        </div>
+        <div id="meter" role="meter" aria-label="收音電平" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+      </div>
+      <div class="language row">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 12h18"/></svg>
+        日文
+        <svg viewBox="0 0 24 24" role="img" aria-label="翻譯為"><path d="M3 12h17m-6-6 6 6-6 6"/></svg>
+        繁體中文（台灣）
+      </div>
+      <div class="row spread" id="liveEngineRow">
+        辨識引擎
+        <select id="liveEngine" class="outline" aria-label="即時辨識引擎" style="max-width:210px">
+          <option value="sensevoice">SenseVoice（內建備援）</option>
+          <option value="nemotron">Nemotron 3.5 串流</option>
+        </select>
+      </div>
+      <label class="row spread">顯示原文<input id="showOriginal" type="checkbox" role="switch" checked></label>
+      <div class="row spread">
+        字幕大小
+        <div class="row stepper">
+          <button id="smaller" aria-label="縮小字幕">A−</button>
+          <span id="size" aria-live="polite">32</span>
+          <button id="larger" aria-label="放大字幕">A+</button>
+        </div>
+      </div>
+      <button id="start">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path class="play" d="M6 4.8q0-2.4 2.2-1.2l13 7.1q2 1.3 0 2.6l-13 7.1Q6 21.6 6 19.2z"/>
+          <rect class="stop" x="4" y="4" width="16" height="16" rx="2"/>
+        </svg><span id="startText">開始收音</span>
+      </button>
+    </section>
+  </div>
+  <section class="panel history" aria-labelledby="historyTitle">
+    <div class="toolbar row spread">
+      <div class="row">
+        <h2 id="historyTitle">字幕紀錄</h2><span id="count">0</span>
+        <select id="session" class="outline" aria-label="選擇收音場次" hidden></select>
+        <button id="exitSample" class="outline" hidden>結束範例</button>
+      </div>
+      <div class="tools">
+        <label class="search row">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+          <input type="search" id="search" autocomplete="off" spellcheck="false" aria-label="搜尋字幕" placeholder="搜尋字幕">
+        </label>
+        <div class="dropdown">
+          <button id="export" class="outline" aria-expanded="false" aria-controls="exportMenu">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></svg>
+            匯出
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+          </button>
+          <div class="menu" id="exportMenu" hidden>
+            <button data-format="bilingual">雙語 SRT</button>
+            <button data-format="srt">繁中 SRT</button>
+            <button data-format="txt">TXT</button>
+          </div>
+        </div>
+        <div class="dropdown">
+          <button id="more" class="outline" aria-label="更多操作" aria-expanded="false" aria-controls="moreMenu">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path stroke-width="3.6" d="M4 12h.01m8 0h.01m8 0h.01"/></svg>
+          </button>
+          <div class="menu" id="moreMenu" hidden><button id="clear" aria-haspopup="dialog">清除字幕紀錄</button></div>
+        </div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table aria-label="字幕紀錄" translate="no">
+        <thead><tr><th>時間碼</th><th>日文原文</th><th>繁體中文</th><th aria-label="複製"></th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <div id="empty" class="row">
+        <span id="emptyText">還沒有字幕</span>
+        <button id="sample" class="outline">載入範例</button>
+      </div>
+    </div>
+  </section>
+  </div>
+  <section id="translateView" class="tr-grid" aria-label="文字精翻" hidden>
+    <div class="panel tr-pane">
+      <div class="row spread">
+        <h2>日文原文</h2>
+        <span id="trModelHint" class="tr-meta">精翻模型：GalTransl-v4-4B</span>
+      </div>
+      <div id="trLiveBusy" class="tr-hint" hidden>即時字幕運行中（共用 GPU 顯存），停止收音後才能使用文字精翻。</div>
+      <textarea id="trInput" class="tr-textarea" lang="ja" placeholder="貼上日文對白、台詞或多段落文字（空白行會保留）…"></textarea>
+      <div class="tr-opts">
+        <select id="trMode" aria-label="翻譯模式">
+          <option value="quality">精翻（GalTransl-4B）</option>
+          <option value="live">快速（Sakura-1.5B）</option>
+        </select>
+        <label class="tr-toggle"><input id="trUseGlossary" type="checkbox" checked>套用術語表</label>
+        <label class="tr-toggle"><input id="trKeepContext" type="checkbox" checked>保留上文</label>
+        <button id="trClearCtx" class="outline" type="button">清空上文</button>
+      </div>
+      <div class="row spread">
+        <span id="trCtxInfo" class="tr-meta">上文紀錄：0 句</span>
+        <button id="trSubmit" class="primary" type="button" style="height:40px;padding:0 20px;border-radius:8px">開始翻譯</button>
+      </div>
+    </div>
+    <div class="panel tr-pane">
+      <div class="row spread">
+        <h2>繁體中文譯文</h2>
+        <div class="row">
+          <span id="trStats" class="tr-meta">尚未翻譯</span>
+          <button id="trCopyAll" class="outline" type="button" disabled>複製全部</button>
+        </div>
+      </div>
+      <div id="trError" class="tr-hint" hidden></div>
+      <div id="trLines" class="tr-lines">
+        <div class="gloss-empty">在左側貼上日文後按「開始翻譯」即可查看逐句結果，每句皆可單獨重譯。</div>
+      </div>
+    </div>
+  </section>
+  <section id="filesView" class="file-grid" aria-label="檔案翻譯" hidden>
+    <div class="panel tr-pane">
+      <div class="row spread">
+        <h2>匯入影音、字幕或歌詞</h2>
+        <span class="tr-meta">上限：文字/字幕 20 MB · 影音 2 GB</span>
+      </div>
+      <div id="fileBusyHint" class="tr-hint" hidden></div>
+      <div id="fileDrop" class="dropzone" tabindex="0" role="button" aria-label="拖放或點擊選擇檔案">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        <strong>拖放檔案至此，或點擊選擇</strong>
+        <span>支援 MP3、WAV、MP4、MKV、SRT、VTT、LRC、TXT</span>
+      </div>
+      <input id="fileInput" type="file" accept=".mp3,.wav,.mp4,.mkv,.txt,.srt,.vtt,.lrc" hidden>
+      <div id="filePicked" class="file-picked" hidden>
+        <span id="filePickedName" class="file-picked-name"></span>
+        <span id="filePickedMeta" class="tr-meta"></span>
+      </div>
+      <div class="tr-opts">
+        <select id="fileMode" aria-label="翻譯模型">
+          <option value="quality">翻譯：精翻（GalTransl-4B）</option>
+          <option value="live">翻譯：快速（Sakura-1.5B）</option>
+        </select>
+        <label id="fileAsrWrap" class="row" hidden>
+          <select id="fileAsrMode" aria-label="辨識引擎">
+            <option value="quality">辨識：Kotoba 精準（慢）</option>
+            <option value="fast">辨識：SenseVoice 快速</option>
+          </select>
+        </label>
+        <label id="fileEncodingWrap" class="row" hidden>
+          <select id="fileEncoding" aria-label="檔案編碼">
+            <option value="auto">編碼：自動偵測</option>
+            <option value="utf-8">UTF-8</option>
+            <option value="cp932">日文 Shift-JIS (CP932)</option>
+            <option value="euc_jp">日文 EUC-JP</option>
+            <option value="cp950">繁中 Big5 (CP950)</option>
+            <option value="gb18030">簡中 GB18030</option>
+            <option value="utf-16">UTF-16</option>
+          </select>
+        </label>
+        <label class="tr-toggle"><input id="fileUseGlossary" type="checkbox" checked>套用術語表</label>
+      </div>
+      <div id="fileError" class="tr-hint" hidden></div>
+      <div class="row spread">
+        <span id="fileStatusHint" class="tr-meta">尚未選擇檔案</span>
+        <div class="row">
+          <button id="fileCancel" class="outline" type="button" hidden>取消</button>
+          <button id="fileStart" class="primary" type="button" style="height:40px;padding:0 20px;border-radius:8px" disabled>開始處理</button>
+        </div>
+      </div>
+    </div>
+    <div class="panel tr-pane">
+      <div class="row spread">
+        <h2>處理進度與成品下載</h2>
+        <span id="fileJobBadge" class="tr-meta">待機</span>
+      </div>
+      <div id="fileProgressBox" hidden>
+        <div class="row spread" style="margin-bottom:6px;font-size:13px">
+          <span id="fileStageText">準備中…</span>
+          <span id="filePctText" class="tr-meta">0%</span>
+        </div>
+        <div class="progress-track"><div id="fileProgressFill" class="progress-fill"></div></div>
+        <div id="fileDetailText" class="tr-meta" style="margin-top:6px"></div>
+      </div>
+      <div id="fileOutputsBox" hidden>
+        <div id="fileOutputs" class="file-outputs"></div>
+        <div id="fileOutputDir" class="tr-meta" style="margin-top:8px;overflow-wrap:anywhere"></div>
+      </div>
+      <div id="filePreviewBar" class="row spread file-preview-bar" hidden>
+        <span id="filePreviewNote" class="tr-meta"></span>
+        <button id="filePreviewToggle" class="outline file-preview-toggle" type="button" aria-expanded="false" aria-controls="filePreviewWrap">
+          <span id="filePreviewToggleText">展開全部</span>
+          <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+      </div>
+      <div id="filePreviewWrap" class="file-preview" hidden>
+        <table aria-label="翻譯結果" translate="no">
+          <thead><tr><th id="filePreviewTimeCol">時間碼</th><th>原文</th><th>繁體中文</th></tr></thead>
+          <tbody id="filePreviewBody"></tbody>
+        </table>
+      </div>
+      <button id="filePreviewMore" class="outline file-preview-more" type="button" hidden></button>
+      <div id="fileEmpty" class="gloss-empty">匯入檔案並按「開始處理」後，可於此查看即時進度、完整譯文與下載成品。</div>
+    </div>
+  </section>
+</main>
+<dialog id="glossaryDialog" aria-labelledby="glossaryTitle">
+  <h2 id="glossaryTitle">術語表（glossary.json）</h2>
+  <p style="margin-top:8px;font-size:13px">儲存後立即生效；譯名會優先受保護再進行 OpenCC 台灣繁中轉換。</p>
+  <div class="gloss-add">
+    <input id="glossSrc" type="text" placeholder="日文原詞（例：星宮先輩）" lang="ja">
+    <input id="glossDst" type="text" placeholder="台灣繁中譯名（例：星宮學姊）">
+    <button id="glossAdd" class="outline" type="button">新增</button>
+  </div>
+  <div id="glossList" class="gloss-list"></div>
+  <form method="dialog" class="row spread">
+    <span id="glossCount" class="tr-meta">0 筆</span>
+    <div class="row">
+      <button class="outline" type="button" id="glossCancel">取消</button>
+      <button class="primary" type="button" id="glossSave">儲存術語表</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="diagnostics" aria-labelledby="diagTitle">
+  <h2 id="diagTitle">系統診斷</h2>
+  <div id="details"></div>
+  <form method="dialog" class="row"><button class="outline">關閉</button></form>
+</dialog>
+<dialog id="instructions" aria-labelledby="helpTitle">
+  <h2 id="helpTitle">使用說明</h2>
+  <ol>
+    <li>執行 Start-Console.cmd 或從浮窗開啟「控制台」。直接開啟 HTML 只能預覽範例。</li>
+    <li>按「開始收音」，等模型就緒再播放日文影音。切換 Windows 預設輸出裝置後，請停止再重新收音。</li>
+    <li>點選紀錄回看字幕，按「返回即時」看最新一句。字級與原文開關只影響網頁，浮窗可另行調整。</li>
+  </ol>
+  <p>網頁與浮窗共用收音，關閉分頁仍會收音。斷線期間的字幕不會補傳。點選右上角的連線狀態可查看診斷。</p>
+  <p>重新整理或關閉分頁會清除紀錄。每次收音從零計時，匯出與清除都涵蓋所選場次的全部字幕，不受搜尋影響。</p>
+  <p class="credit">預覽照片 <a href="https://commons.wikimedia.org/wiki/File:鎌倉高校前駅20190626-P1030485.jpg" target="_blank" rel="noreferrer">〈鎌倉高校前駅〉</a> くろふね · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>（依視窗裁切顯示）</p>
+  <form method="dialog" class="row"><button class="outline">關閉</button></form>
+</dialog>
+<dialog id="confirmClear" aria-labelledby="confirmTitle">
+  <h2 id="confirmTitle">清除字幕紀錄？</h2>
+  <p>將清除此場次的所有字幕，包含搜尋結果以外的紀錄。清除後無法復原。</p>
+  <form method="dialog" class="row">
+    <button class="outline" autofocus>取消</button><button id="confirm" class="primary">清除</button>
+  </form>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

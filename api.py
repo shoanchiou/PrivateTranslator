@@ -1,0 +1,634 @@
+# -*- coding: utf-8 -*-
+"""FastAPI local service (127.0.0.1) — M1 live routes + M2 translate/glossary/OpenAI shell + M3 file jobs."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlparse
+
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+
+from core import load_config, load_glossary, save_glossary
+from core.asr import ASREngine
+from core.jobs import (
+    InsufficientStorageError,
+    JobManager,
+    PayloadTooLargeError,
+    ServiceShuttingDownError,
+)
+from core.live import LivePipeline
+from core.translator import (
+    ModelSwitchError,
+    Translator,
+    TranslatorBusyError,
+    TranslatorFatalError,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+_TRUSTED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_JSON_BYTES = 262_144
+_MAX_GLOSSARY_ENTRIES = 2000
+_MAX_GLOSSARY_TEXT_LEN = 200
+_MAX_CHAT_MESSAGES = 64
+
+_CHAT_MODEL_MAP = {
+    "live": "live",
+    "sakura": "live",
+    "sakura-1.5b": "live",
+    "sakura-1.5b:latest": "live",
+    "quality": "quality",
+    "galtransl": "quality",
+    "galtransl-4b": "quality",
+    "hf.co/sakurallm/galtransl-v4-4b-2601:q5_k_s": "quality",
+}
+
+
+def _parse_host_header(raw_host: str | None) -> tuple[str, int | None] | None:
+    if not raw_host:
+        return None
+    value = raw_host.strip().lower()
+    if not value or any(ch.isspace() for ch in value) or "/" in value or "@" in value:
+        return None
+    if value.startswith("["):
+        end = value.find("]")
+        if end == -1:
+            return None
+        hostname = value[1:end]
+        rest = value[end + 1 :]
+        if not rest:
+            return hostname, None
+        if not rest.startswith(":") or not rest[1:].isdecimal():
+            return None
+        port = int(rest[1:])
+        return (hostname, port) if 1 <= port <= 65535 else None
+    if value.count(":") > 1:
+        return None
+    if ":" in value:
+        hostname, port_str = value.split(":", 1)
+        if not port_str.isdecimal():
+            return None
+        port = int(port_str)
+        return (hostname, port) if (hostname and 1 <= port <= 65535) else None
+    return value, None
+
+
+def _validate_local_request(headers: Any, scope: dict[str, Any], fallback_port: int) -> tuple[bool, str]:
+    server = scope.get("server")
+    server_port = int(server[1]) if (isinstance(server, (tuple, list)) and len(server) >= 2 and isinstance(server[1], int)) else fallback_port
+
+    parsed_host = _parse_host_header(headers.get("host"))
+    if parsed_host is None:
+        return False, "Missing or invalid Host header"
+    host_name, host_port = parsed_host
+    if host_name not in _TRUSTED_HOSTS:
+        return False, "Untrusted Host header"
+    effective_host_port = host_port if host_port is not None else 80
+    if effective_host_port != server_port:
+        return False, "Untrusted Host port"
+
+    origin = headers.get("origin")
+    # Native clients (PySide6 overlay, PotPlayer, LunaTranslator, curl) omit Origin.
+    if not origin:
+        return True, ""
+
+    parsed_origin = urlparse(origin.strip())
+    if parsed_origin.scheme != "http":
+        return False, "Untrusted Origin scheme"
+    if parsed_origin.username is not None or parsed_origin.password is not None:
+        return False, "Untrusted Origin credentials"
+    if parsed_origin.path not in ("", "/") or parsed_origin.params or parsed_origin.query or parsed_origin.fragment:
+        return False, "Invalid Origin header"
+    origin_host = (parsed_origin.hostname or "").lower()
+    if origin_host not in _TRUSTED_HOSTS:
+        return False, "Untrusted Origin host"
+    try:
+        origin_port = parsed_origin.port if parsed_origin.port is not None else 80
+    except ValueError:
+        return False, "Invalid Origin port"
+    if origin_port != server_port:
+        return False, "Untrusted Origin port"
+    return True, ""
+
+
+async def _read_json_body(request: Request, max_bytes: int = _MAX_JSON_BYTES) -> Any:
+    raw_len = request.headers.get("content-length")
+    if raw_len is not None:
+        try:
+            declared = int(raw_len)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="無效的 Content-Length") from exc
+        if declared > max_bytes:
+            raise HTTPException(status_code=413, detail=f"請求內容超過 {max_bytes} 位元組上限")
+
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(status_code=413, detail=f"請求內容超過 {max_bytes} 位元組上限")
+
+    if not buf:
+        raise HTTPException(status_code=400, detail="請求內容不可為空")
+    try:
+        return json.loads(buf.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="無效的 JSON 內容") from exc
+
+
+def _extract_message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "\n".join(parts)
+    return ""
+
+
+def _parse_bool_query(value: str | bool, name: str = "use_glossary") -> bool:
+    if isinstance(value, bool):
+        return value
+    low = value.strip().lower()
+    if low in ("true", "1", "yes"):
+        return True
+    if low in ("false", "0", "no"):
+        return False
+    raise HTTPException(status_code=400, detail=f"{name} 必須是 true 或 false")
+
+
+def create_app() -> FastAPI:
+    initial_cfg = load_config()
+    fallback_port = int(initial_cfg.get("server", {}).get("port", 18765))
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        cfg = load_config()
+        asr_cfg = cfg["asr"]
+        tr_cfg = cfg["translator"]
+
+        asr = ASREngine(
+            model_path=asr_cfg["model_path"],
+            device=str(asr_cfg.get("device", "cpu")),
+            compute_type=str(asr_cfg.get("compute_type", "int8")),
+            cpu_threads=int(asr_cfg.get("cpu_threads", 8)),
+            default_language=str(asr_cfg.get("language", "ja")),
+            sensevoice_model_path=asr_cfg.get("sensevoice_model_path"),
+            sensevoice_tokens_path=asr_cfg.get("sensevoice_tokens_path"),
+            sensevoice_use_itn=bool(asr_cfg.get("sensevoice_use_itn", True)),
+        )
+
+        translator = Translator(
+            ollama_base_url=str(tr_cfg.get("ollama_base_url", "http://127.0.0.1:11434")),
+            live_model=str(tr_cfg.get("live_model", "sakura-1.5b:latest")),
+            quality_model=str(
+                tr_cfg.get("quality_model", "hf.co/SakuraLLM/GalTransl-v4-4B-2601:Q5_K_S")
+            ),
+            live_num_ctx=int(tr_cfg.get("live_num_ctx", 2048)),
+            live_history_turns=int(tr_cfg.get("live_history_turns", 2)),
+            live_timeout_sec=float(tr_cfg.get("live_timeout_sec", 2.5)),
+            quality_num_ctx=int(tr_cfg.get("quality_num_ctx", 4096)),
+            quality_history_turns=int(tr_cfg.get("quality_history_turns", 6)),
+            quality_timeout_sec=float(tr_cfg.get("quality_timeout_sec", 45.0)),
+            timeout_sec=float(tr_cfg.get("timeout_sec", 15.0)),
+            opencc_config=str(tr_cfg.get("opencc_config", "s2twp")),
+            keep_alive=str(tr_cfg.get("keep_alive", "10m")),
+        )
+        live = LivePipeline(cfg=cfg, asr=asr, translator=translator)
+        jobs = JobManager(cfg=cfg, asr=asr, translator=translator)
+
+        app.state.config = cfg
+        app.state.asr = asr
+        app.state.translator = translator
+        app.state.live = live
+        app.state.jobs = jobs
+        app.state.instance_id = uuid.uuid4().hex[:12]
+        app.state.shutting_down = bool(getattr(app.state, "shutting_down", False))
+        app.state.overlay_callbacks = getattr(app.state, "overlay_callbacks", None)
+
+        await translator.refresh_ps()
+        try:
+            yield
+        finally:
+            app.state.shutting_down = True
+            await jobs.shutdown()
+            await live.shutdown()
+            await translator.close()
+
+    app = FastAPI(title="PrivateTranslator Local Kernel", version="1.0.0", lifespan=lifespan)
+
+    def _ensure_not_shutting_down() -> None:
+        if getattr(app.state, "shutting_down", False):
+            raise HTTPException(status_code=503, detail="服務正在關閉中")
+
+    @app.middleware("http")
+    async def local_origin_guard(request: Request, call_next):
+        ok, reason = _validate_local_request(request.headers, request.scope, fallback_port)
+        if not ok:
+            return JSONResponse(status_code=403, content={"detail": reason})
+        return await call_next(request)
+
+    @app.get("/health")
+    async def health():
+        translator: Translator = app.state.translator
+        asr: ASREngine = app.state.asr
+        live: LivePipeline = app.state.live
+        jobs: JobManager = app.state.jobs
+        await translator.refresh_ps_if_stale(10.0)
+        cb = getattr(app.state, "overlay_callbacks", None)
+        return {
+            "status": "ok",
+            "app_id": "PrivateTranslator",
+            "instance_id": getattr(app.state, "instance_id", ""),
+            "api_version": "1.0",
+            "shutting_down": bool(getattr(app.state, "shutting_down", False)),
+            "overlay": {
+                "available": cb is not None,
+                "visible": bool(cb["is_visible"]()) if cb is not None else False,
+            },
+            "asr": asr.get_status(),
+            "translator": translator.get_status(),
+            "live": live.get_status(),
+            "job": jobs.get_active_summary(),
+        }
+
+    @app.post("/v1/overlay/show")
+    async def overlay_show():
+        _ensure_not_shutting_down()
+        cb = getattr(app.state, "overlay_callbacks", None)
+        if cb is None:
+            raise HTTPException(status_code=503, detail="目前以純後端模式執行，無桌面浮窗")
+        cb["show"]()
+        return {"ok": True, "available": True, "visible": True}
+
+    # --- M1 Live Routes ---
+
+    @app.post("/v1/live/start")
+    async def live_start():
+        _ensure_not_shutting_down()
+        live: LivePipeline = app.state.live
+        try:
+            return await live.start()
+        except TranslatorBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ModelSwitchError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to start live capture: {exc}") from exc
+
+    @app.post("/v1/live/stop")
+    async def live_stop():
+        live: LivePipeline = app.state.live
+        return await live.stop()
+
+    @app.get("/v1/live/status")
+    async def live_status():
+        live: LivePipeline = app.state.live
+        return live.get_status()
+
+    @app.post("/v1/live/engine")
+    async def live_set_engine(request: Request):
+        _ensure_not_shutting_down()
+        body = await _read_json_body(request, max_bytes=4096)
+        if not isinstance(body, dict) or not isinstance(body.get("engine"), str):
+            raise HTTPException(status_code=400, detail="請求必須包含 engine 字串欄位")
+        live: LivePipeline = app.state.live
+        try:
+            return await live.set_asr_engine(body["engine"])
+        except TranslatorBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- M2 Glossary & Text Translation Routes ---
+
+    @app.get("/v1/glossary")
+    async def glossary_get():
+        data = load_glossary()
+        return {"glossary": data, "count": len(data)}
+
+    @app.put("/v1/glossary")
+    async def glossary_put(request: Request):
+        body = await _read_json_body(request, max_bytes=262_144)
+        raw_map = body.get("glossary") if isinstance(body, dict) and isinstance(body.get("glossary"), dict) else body
+        if not isinstance(raw_map, dict):
+            raise HTTPException(status_code=400, detail="術語表必須是 {原文: 譯名} JSON 物件")
+        if len(raw_map) > _MAX_GLOSSARY_ENTRIES:
+            raise HTTPException(status_code=400, detail=f"術語表不可超過 {_MAX_GLOSSARY_ENTRIES} 筆")
+        for k, v in raw_map.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise HTTPException(status_code=400, detail="術語表的鍵與值必須都是字串")
+            if len(k) > _MAX_GLOSSARY_TEXT_LEN or len(v) > _MAX_GLOSSARY_TEXT_LEN:
+                raise HTTPException(status_code=400, detail=f"單筆術語長度不可超過 {_MAX_GLOSSARY_TEXT_LEN} 字元")
+        saved = save_glossary(raw_map)
+        return {"glossary": saved, "count": len(saved)}
+
+    @app.post("/v1/translate")
+    async def translate_endpoint(request: Request):
+        _ensure_not_shutting_down()
+        translator: Translator = app.state.translator
+        body = await _read_json_body(request, max_bytes=262_144)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="請求內容必須是 JSON 物件")
+
+        text = body.get("text", "")
+        mode = str(body.get("mode", "quality")).strip().lower()
+        context = body.get("context")
+        use_glossary = body.get("use_glossary", True)
+        if not isinstance(use_glossary, bool):
+            raise HTTPException(status_code=400, detail="use_glossary 必須是布林值")
+
+        source_lang = body.get("source_lang")
+        if source_lang is not None:
+            if not isinstance(source_lang, str) or source_lang.strip().lower() not in ("ja", "ja-jp", "jp"):
+                raise HTTPException(status_code=400, detail="v1 僅支援日文來源語言（source_lang: 'ja'）")
+
+        if context is not None and not isinstance(context, list):
+            raise HTTPException(status_code=400, detail="context 必須是陣列")
+
+        try:
+            return await translator.translate_text(
+                text=text,
+                mode=mode,
+                context=context,
+                use_glossary=use_glossary,
+                is_disconnected=request.is_disconnected,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TranslatorBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ModelSwitchError, TranslatorFatalError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"翻譯失敗：{exc}") from exc
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(request: Request):
+        """Minimal non-streaming OpenAI-compatible shell for third-party apps."""
+        _ensure_not_shutting_down()
+        translator: Translator = app.state.translator
+        body = await _read_json_body(request, max_bytes=262_144)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+        stream_flag = body.get("stream", False)
+        if not isinstance(stream_flag, bool):
+            raise HTTPException(status_code=400, detail="stream must be a boolean")
+        if stream_flag:
+            raise HTTPException(status_code=400, detail="Streaming (stream=true) is not supported")
+
+        raw_model = str(body.get("model", "quality")).strip().lower()
+        mode = _CHAT_MODEL_MAP.get(raw_model)
+        if mode is None:
+            raise HTTPException(status_code=400, detail=f"Unknown model '{raw_model}'. Use 'live' or 'quality'.")
+
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise HTTPException(status_code=400, detail="messages must be a non-empty list")
+        if len(messages) > _MAX_CHAT_MESSAGES:
+            raise HTTPException(status_code=400, detail=f"messages cannot exceed {_MAX_CHAT_MESSAGES} entries")
+
+        last_user_idx = -1
+        for idx in range(len(messages) - 1, -1, -1):
+            msg = messages[idx]
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                last_user_idx = idx
+                break
+        if last_user_idx < 0:
+            raise HTTPException(status_code=400, detail="No user message found in messages")
+
+        source_text = _extract_message_text(messages[last_user_idx].get("content")).strip()
+        if not source_text:
+            raise HTTPException(status_code=400, detail="User message content is empty")
+
+        context: list[dict] = []
+        pending_user: str | None = None
+        for msg in messages[:last_user_idx]:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            content = _extract_message_text(msg.get("content")).strip()
+            if role == "user" and content:
+                pending_user = content
+            elif role == "assistant" and content and pending_user:
+                context.append({"ja": pending_user, "zh_tw": content})
+                pending_user = None
+
+        try:
+            result = await translator.translate_text(
+                text=source_text,
+                mode=mode,
+                context=context,
+                use_glossary=True,
+                is_disconnected=request.is_disconnected,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TranslatorBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ModelSwitchError, TranslatorFatalError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Translation failed: {exc}") from exc
+
+        if result.get("failed_lines", 0) > 0:
+            first_err = next(
+                (str(ln.get("error") or "unknown") for ln in result.get("lines", []) if ln.get("ok") is False),
+                "unknown",
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"翻譯失敗（{result['failed_lines']} 句失敗）：{first_err}",
+            )
+
+        finish_reason = "length" if result.get("truncated") else "stop"
+        return {
+            "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": mode,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": result["zh_tw"]},
+                    "finish_reason": finish_reason,
+                }
+            ],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        }
+
+    # --- M3 File Translation Job Routes (raw binary streaming body, zero multipart dep) ---
+
+    @app.post("/v1/jobs", status_code=202)
+    async def jobs_create(
+        request: Request,
+        filename: str = Query(..., min_length=1, max_length=255),
+        mode: str = Query("quality"),
+        asr_mode: str = Query("quality"),
+        use_glossary: str = Query("true"),
+        encoding: str = Query("auto"),
+        client_request_id: str | None = Query(None, max_length=64),
+    ):
+        _ensure_not_shutting_down()
+        content_type = (request.headers.get("content-type") or "").lower()
+        if "multipart/form-data" in content_type:
+            raise HTTPException(
+                status_code=415,
+                detail="請改用原始位元組串流上傳（Content-Type: application/octet-stream）並以 ?filename=... 傳遞檔名",
+            )
+
+        glossary_flag = _parse_bool_query(use_glossary, "use_glossary")
+        raw_len = request.headers.get("content-length")
+        content_length: int | None = None
+        if raw_len is not None:
+            try:
+                content_length = int(raw_len)
+                if content_length < 0:
+                    raise ValueError("negative length")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="無效的 Content-Length") from exc
+
+        jobs: JobManager = app.state.jobs
+        try:
+            return await jobs.create_and_start_from_stream(
+                filename=filename,
+                stream_iter=request.stream(),
+                content_length=content_length,
+                mode=mode.strip().lower(),
+                asr_mode=asr_mode.strip().lower(),
+                use_glossary=glossary_flag,
+                encoding=encoding.strip().lower(),
+                client_request_id=client_request_id,
+            )
+        except ServiceShuttingDownError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except PayloadTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except InsufficientStorageError as exc:
+            raise HTTPException(status_code=507, detail=str(exc)) from exc
+        except TranslatorBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/jobs")
+    async def jobs_list():
+        jobs: JobManager = app.state.jobs
+        return {"jobs": jobs.list_jobs()}
+
+    @app.get("/v1/jobs/{job_id}")
+    async def jobs_get(job_id: str):
+        jobs: JobManager = app.state.jobs
+        data = jobs.get_job(job_id)
+        if data is None:
+            raise HTTPException(status_code=404, detail="找不到指定的任務")
+        return data
+
+    @app.get("/v1/jobs/{job_id}/items")
+    async def jobs_items(
+        job_id: str,
+        offset: int = Query(0, ge=0),
+        limit: int = Query(200, ge=1, le=1000),
+    ):
+        jobs: JobManager = app.state.jobs
+        data = jobs.get_job_items(job_id, offset=offset, limit=limit)
+        if data is None:
+            raise HTTPException(status_code=404, detail="找不到指定的任務")
+        return data
+
+    @app.post("/v1/jobs/{job_id}/cancel")
+    async def jobs_cancel(job_id: str):
+        jobs: JobManager = app.state.jobs
+        data = jobs.cancel_job(job_id)
+        if data is None:
+            raise HTTPException(status_code=404, detail="找不到指定的任務")
+        return data
+
+    @app.get("/v1/jobs/{job_id}/download/{key}")
+    async def jobs_download(job_id: str, key: str):
+        jobs: JobManager = app.state.jobs
+        found = jobs.get_download_file(job_id, key)
+        if found is None:
+            raise HTTPException(status_code=404, detail="找不到指定的輸出檔案")
+        file_path, download_name = found
+        encoded_name = quote(download_name, safe="")
+        return FileResponse(
+            path=file_path,
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    # --- Pure Read-Only Caption Broadcast WS ---
+
+    @app.websocket("/v1/captions")
+    async def captions_ws(websocket: WebSocket):
+        ok, _reason = _validate_local_request(websocket.headers, websocket.scope, fallback_port)
+        if not ok:
+            await websocket.close(code=1008)
+            return
+
+        await websocket.accept()
+        live: LivePipeline = app.state.live
+        sub_q = live.subscribe()
+
+        async def _sender() -> None:
+            while True:
+                msg = await sub_q.get()
+                await websocket.send_json(msg)
+
+        async def _receiver() -> None:
+            try:
+                while True:
+                    msg = await websocket.receive()
+                    if msg.get("type") == "websocket.disconnect":
+                        break
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+
+        sender_task = asyncio.create_task(_sender())
+        receiver_task = asyncio.create_task(_receiver())
+        try:
+            done, _pending = await asyncio.wait(
+                {sender_task, receiver_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in done:
+                exc = task.exception()
+                if exc is not None and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
+                    logger.debug("WS /v1/captions closed: %r", exc)
+        finally:
+            for task in (sender_task, receiver_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
+            live.unsubscribe(sub_q)
+
+    @app.get("/", include_in_schema=False)
+    def console_redirect():
+        return RedirectResponse("/control/")
+
+    web = Path(__file__).resolve().parent / "ui" / "web"
+    app.mount("/control", StaticFiles(directory=web, html=True), name="control")
+
+    return app
+
+
+app = create_app()

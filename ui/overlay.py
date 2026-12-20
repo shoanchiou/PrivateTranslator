@@ -1,0 +1,839 @@
+# -*- coding: utf-8 -*-
+"""PySide6 frameless always-on-top translucent subtitle overlay (client-only; talks to 127.0.0.1 API).
+
+Visual design:
+- Left-aligned 4px rounded colored accent bars for JA / ZH lines
+- Dual color themes: yellow_white (#FDE047 JA + #FFFFFF ZH) and cyan_yellow (#55FFFF JA + #FFDD00 ZH)
+- Dynamic multi-line stack (up to 8 recent entries) with hairline dividers and zero clipping
+- Auto-hiding hover toolbar with pin toggle ('釘') and hide-to-tray close button ('×')
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+
+import httpx
+import websockets
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLayout,
+    QProgressBar,
+    QPushButton,
+    QSizeGrip,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core import load_config, save_config
+
+THEMES: dict[str, dict[str, str]] = {
+    "yellow_white": {
+        "label": "黃/白",
+        "ja_color": "#FDE047",
+        "ja_bar": "#FACC15",
+        "zh_color": "#FFFFFF",
+        "zh_bar": "#38BDF8",
+    },
+    "cyan_yellow": {
+        "label": "青/黃",
+        "ja_color": "#55FFFF",
+        "ja_bar": "#22D3EE",
+        "zh_color": "#FFDD00",
+        "zh_bar": "#FACC15",
+    },
+}
+THEME_ORDER = ("yellow_white", "cyan_yellow")
+
+
+class _LevelBar(QProgressBar):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setRange(0, 100)
+        self.setValue(0)
+        self.setTextVisible(False)
+        self.setFixedSize(64, 8)
+        self._level_high: bool | None = None
+        self.set_level(0.0)
+
+    def set_level(self, level: float) -> None:
+        val = max(0, min(100, int(round(level * 100))))
+        self.setValue(val)
+        is_high = val >= 85
+        if is_high != self._level_high:
+            self._level_high = is_high
+            color = "#F59E0B" if is_high else "#22C55E"
+            self.setStyleSheet(
+                f"QProgressBar {{ background: rgba(255,255,255,0.16); border: none; border-radius: 4px; }}"
+                f"QProgressBar::chunk {{ background: {color}; border-radius: 4px; }}"
+            )
+
+
+def _make_tool_btn(text: str, tip: str, width: int | None = None) -> QPushButton:
+    btn = QPushButton(text)
+    btn.setToolTip(tip)
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    if width is not None:
+        btn.setFixedWidth(width)
+    btn.setFixedHeight(26)
+    btn.setStyleSheet(
+        "QPushButton {"
+        "  color: #E2E8F0;"
+        "  background: rgba(255, 255, 255, 0.10);"
+        "  border: 1px solid rgba(255, 255, 255, 0.14);"
+        "  border-radius: 6px;"
+        "  padding: 0 7px;"
+        "  font-size: 12px;"
+        "}"
+        "QPushButton:hover { background: rgba(255, 255, 255, 0.22); }"
+        "QPushButton:pressed { background: rgba(255, 255, 255, 0.30); }"
+        "QPushButton:checked { background: rgba(59, 130, 246, 0.55); border-color: rgba(96, 165, 250, 0.7); }"
+        "QPushButton:disabled { color: rgba(226, 232, 240, 0.45); }"
+    )
+    return btn
+
+
+class _CaptionCanvas(QWidget):
+    """QPainter canvas rendering left-aligned 4px accent-bar bilingual captions with dynamic multi-line packing."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._entries: list[dict] = []
+        self._font_size = 24
+        self._show_original = True
+        self._theme_key = "yellow_white"
+        self._placeholder = "點擊「開始」聆聽系統聲音並顯示台灣繁中即時字幕"
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, 0)
+
+    def sizeHint(self) -> QSize:
+        return QSize(0, 120)
+
+    def set_config(self, font_size: int, show_original: bool, theme_key: str) -> None:
+        self._font_size = font_size
+        self._show_original = bool(show_original)
+        self._theme_key = theme_key if theme_key in THEMES else "yellow_white"
+        self.update()
+
+    def set_placeholder(self, text: str) -> None:
+        self._placeholder = text
+        self.update()
+
+    def set_entries(self, entries: list[dict]) -> None:
+        self._entries = list(entries)
+        self.update()
+
+    @staticmethod
+    def _fonts(base_size: int) -> tuple[QFont, QFont]:
+        ja_size = max(10, int(round(base_size * 0.62)))
+        ja_font = QFont("Yu Gothic UI", ja_size)
+        ja_font.setWeight(QFont.Weight.DemiBold)
+        zh_font = QFont("Microsoft JhengHei UI", base_size)
+        zh_font.setBold(True)
+        return ja_font, zh_font
+
+    @staticmethod
+    def _text_rect(font: QFont, text: str, width: int) -> int:
+        if not text:
+            return 0
+        fm = QFontMetrics(font)
+        rect = fm.boundingRect(
+            0,
+            0,
+            max(100, width),
+            10000,
+            Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft,
+            text,
+        )
+        return rect.height() + 4
+
+    def _draw_shadowed_text(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        text: str,
+        font: QFont,
+        color: QColor,
+        align: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft,
+    ) -> None:
+        painter.setFont(font)
+        flags = int(Qt.TextFlag.TextWordWrap | align | Qt.AlignmentFlag.AlignTop)
+        alpha_factor = color.alphaF()
+        shadow_color = QColor(0, 0, 0, int(round(210 * alpha_factor)))
+        painter.setPen(shadow_color)
+        painter.drawText(rect.translated(1.0, 1.5), flags, text)
+        painter.drawText(rect.translated(0.0, 1.0), flags, text)
+        painter.setPen(color)
+        painter.drawText(rect, flags, text)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+
+        w = self.width()
+        h = self.height()
+        if w <= 20 or h <= 16:
+            return
+
+        theme = THEMES.get(self._theme_key, THEMES["yellow_white"])
+        pad_x = 4
+        bar_w = 4
+        bar_gap = 10
+        text_w = max(100, w - pad_x * 2 - bar_w - bar_gap)
+        avail_h = max(20, h - 8)
+
+        if not self._entries:
+            _ja_f, zh_f = self._fonts(max(13, min(self._font_size - 2, 22)))
+            zh_col = QColor(theme["zh_color"])
+            zh_col.setAlphaF(0.86)
+            box_h = self._text_rect(zh_f, self._placeholder, max(120, w - 16))
+            y = max(4.0, (h - box_h) / 2.0)
+            self._draw_shadowed_text(
+                painter,
+                QRectF(8.0, y, w - 16.0, box_h + 4.0),
+                self._placeholder,
+                zh_f,
+                zh_col,
+                align=Qt.AlignmentFlag.AlignHCenter,
+            )
+            return
+
+        entry_gap = 9
+        line_gap = 3
+
+        def _measure_entry(entry: dict, ja_f: QFont, zh_f: QFont) -> tuple[str, str, int, int, int]:
+            ja_txt = str(entry.get("ja") or "") if self._show_original else ""
+            raw_zh = str(entry.get("zh_tw") or "")
+            state = entry.get("state", "final")
+            if state == "draft" and not raw_zh.strip():
+                zh_txt = "翻譯中…"
+            else:
+                zh_txt = raw_zh
+            if ja_txt and ja_txt.strip() == zh_txt.strip():
+                ja_txt = ""
+            ja_h = self._text_rect(ja_f, ja_txt, text_w) if ja_txt else 0
+            zh_h = self._text_rect(zh_f, zh_txt, text_w) if zh_txt else 0
+            total = ja_h + zh_h + (line_gap if (ja_h and zh_h) else 0)
+            return ja_txt, zh_txt, ja_h, zh_h, total
+
+        ja_font, zh_font = self._fonts(self._font_size)
+        measured_newest = _measure_entry(self._entries[-1], ja_font, zh_font)
+
+        # If the newest entry alone exceeds available height, gracefully shrink down to 12pt so nothing clips.
+        if measured_newest[4] > avail_h:
+            for sz in range(self._font_size - 1, 11, -1):
+                jf, zf = self._fonts(sz)
+                m = _measure_entry(self._entries[-1], jf, zf)
+                ja_font, zh_font, measured_newest = jf, zf, m
+                if m[4] <= avail_h:
+                    break
+
+        # Pack newest -> oldest upward while entries fit inside canvas height.
+        packed: list[tuple[dict, tuple[str, str, int, int, int]]] = [(self._entries[-1], measured_newest)]
+        used_h = measured_newest[4]
+        for entry in reversed(self._entries[:-1]):
+            m = _measure_entry(entry, ja_font, zh_font)
+            needed = m[4] + entry_gap
+            if used_h + needed <= avail_h:
+                packed.append((entry, m))
+                used_h += needed
+            else:
+                break
+        packed.reverse()
+
+        y = max(4.0, (h - used_h) / 2.0)
+        count = len(packed)
+        for idx, (entry, (ja_txt, zh_txt, ja_h, zh_h, _entry_h)) in enumerate(packed):
+            is_newest = idx == count - 1
+            is_draft = entry.get("state") == "draft" and not str(entry.get("zh_tw") or "").strip()
+            opacity = 1.0 if is_newest else max(0.46, 0.72 - (count - 2 - idx) * 0.12)
+
+            if idx > 0:
+                sep_y = y - entry_gap / 2.0
+                painter.setPen(QPen(QColor(255, 255, 255, 30), 1))
+                painter.drawLine(int(pad_x), int(sep_y), int(w - pad_x), int(sep_y))
+
+            text_x = float(pad_x + bar_w + bar_gap)
+
+            if ja_txt and ja_h > 0:
+                ja_bar = QColor(theme["ja_bar"])
+                ja_bar.setAlphaF(opacity)
+                bar_path = QPainterPath()
+                bar_path.addRoundedRect(QRectF(pad_x, y + 2.0, bar_w, max(6.0, ja_h - 4.0)), 2.0, 2.0)
+                painter.fillPath(bar_path, ja_bar)
+
+                ja_col = QColor(theme["ja_color"])
+                ja_col.setAlphaF(opacity)
+                self._draw_shadowed_text(
+                    painter,
+                    QRectF(text_x, y, float(text_w), float(ja_h + 2)),
+                    ja_txt,
+                    ja_font,
+                    ja_col,
+                )
+                y += ja_h + (line_gap if zh_h > 0 else 0)
+
+            if zh_txt and zh_h > 0:
+                zh_bar = QColor(theme["zh_bar"])
+                zh_bar.setAlphaF(opacity * (0.55 if is_draft else 1.0))
+                bar_path = QPainterPath()
+                bar_path.addRoundedRect(QRectF(pad_x, y + 3.0, bar_w, max(8.0, zh_h - 6.0)), 2.0, 2.0)
+                painter.fillPath(bar_path, zh_bar)
+
+                zh_col = QColor(theme["zh_color"])
+                zh_col.setAlphaF(opacity * (0.60 if is_draft else 1.0))
+                self._draw_shadowed_text(
+                    painter,
+                    QRectF(text_x, y, float(text_w), float(zh_h + 2)),
+                    zh_txt,
+                    zh_font,
+                    zh_col,
+                )
+                y += zh_h
+
+            y += entry_gap
+
+
+class SubtitleOverlay(QWidget):
+    """Translucent always-on-top subtitle window with System Tray hide-on-close semantics."""
+
+    caption_received = Signal(dict)
+    status_received = Signal(dict)
+    ws_state_changed = Signal(bool)
+    action_error = Signal(str)
+    action_finished = Signal()
+    visibility_changed = Signal(bool)
+    hidden_by_user = Signal()
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 18765) -> None:
+        super().__init__()
+        self._host = host
+        self._port = int(port)
+        self._base_url = f"http://{self._host}:{self._port}"
+        self._ws_url = f"ws://{self._host}:{self._port}/v1/captions"
+
+        cfg = load_config()
+        ov = cfg.get("overlay", {})
+        self._font_size = max(14, min(44, int(ov.get("font_size", 24))))
+        self._opacity = max(0.35, min(0.98, float(ov.get("opacity", 0.86))))
+        self._show_original = bool(ov.get("show_original", True))
+        raw_theme = str(ov.get("theme", "yellow_white"))
+        self._theme = raw_theme if raw_theme in THEMES else "yellow_white"
+        self._auto_hide_toolbar = bool(ov.get("auto_hide_toolbar", True))
+        self._pinned_toolbar = bool(ov.get("pinned_toolbar", False))
+
+        self._entries: list[dict] = []
+        self._max_entries = 8
+        self._running = False
+        self._starting = False
+        self._busy = False
+        self._ws_connected = False
+        self._last_error: str | None = None
+        self._drag_pos: QPoint | None = None
+        self._closing = False
+        self._allow_close = False
+        self._stop_evt = threading.Event()
+        self._last_status_style: tuple[str, str] | None = None
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.setInterval(1200)
+        self._hide_timer.timeout.connect(self._maybe_auto_hide_toolbar)
+
+        self._build_window(ov)
+        self._build_ui()
+        self._apply_styles()
+
+        self.caption_received.connect(self._on_caption)
+        self.status_received.connect(self._on_status)
+        self.ws_state_changed.connect(self._on_ws_state)
+        self.action_error.connect(self._on_action_error)
+        self.action_finished.connect(self._on_action_finished)
+
+        self._status_thread = threading.Thread(target=self._poll_status_loop, daemon=True, name="ui-status")
+        self._ws_thread = threading.Thread(target=self._ws_loop, daemon=True, name="ui-ws")
+        self._status_thread.start()
+        self._ws_thread.start()
+
+    def _build_window(self, ov: dict) -> None:
+        self.setWindowTitle("PrivateTranslator")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Window
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
+        self.setMinimumSize(460, 120)
+
+        w = max(460, int(ov.get("width", 920)))
+        h = max(120, int(ov.get("height", 220)))
+        self.resize(w, h)
+        x, y = ov.get("x"), ov.get("y")
+        if isinstance(x, int) and isinstance(y, int):
+            self.move(x, y)
+        else:
+            screen = self.screen()
+            if screen is not None:
+                geo = screen.availableGeometry()
+                self.move(geo.x() + (geo.width() - w) // 2, geo.y() + geo.height() - h - 48)
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        root.setContentsMargins(14, 8, 14, 8)
+        root.setSpacing(4)
+
+        self._toolbar_wrap = QWidget(self)
+        tb_layout = QVBoxLayout(self._toolbar_wrap)
+        tb_layout.setContentsMargins(0, 0, 0, 0)
+        tb_layout.setSpacing(4)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(5)
+
+        self._toggle_btn = _make_tool_btn("▶ 開始", "開始 / 停止系統收音即時字幕")
+        self._toggle_btn.setFixedWidth(74)
+        self._toggle_btn.clicked.connect(self._on_toggle_clicked)
+        bar.addWidget(self._toggle_btn)
+
+        self._level_bar = _LevelBar()
+        self._level_bar.setToolTip("系統收音音量")
+        bar.addWidget(self._level_bar)
+
+        self._status_lbl = QLabel("待機")
+        self._status_lbl.setStyleSheet(
+            "color: #CBD5E1; font-size: 12px; padding: 2px 8px;"
+            "background: rgba(255,255,255,0.08); border-radius: 6px;"
+        )
+        bar.addWidget(self._status_lbl)
+
+        bar.addStretch(1)
+
+        console_btn = _make_tool_btn("控制台", "開啟本機網頁控制台")
+        console_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(self._base_url + "/control/"))
+        )
+        bar.addWidget(console_btn)
+
+        self._theme_btn = _make_tool_btn(THEMES[self._theme]["label"], "切換字幕雙配色（黃/白 ↔ 青/黃）")
+        self._theme_btn.clicked.connect(self._cycle_theme)
+        bar.addWidget(self._theme_btn)
+
+        self._orig_btn = _make_tool_btn("原文", "顯示 / 隱藏日文原文")
+        self._orig_btn.setCheckable(True)
+        self._orig_btn.setChecked(self._show_original)
+        self._orig_btn.toggled.connect(self._on_toggle_original)
+        bar.addWidget(self._orig_btn)
+
+        btn_font_down = _make_tool_btn("A-", "縮小字幕", 30)
+        btn_font_down.clicked.connect(lambda: self._adjust_font(-2))
+        bar.addWidget(btn_font_down)
+
+        btn_font_up = _make_tool_btn("A+", "放大字幕", 30)
+        btn_font_up.clicked.connect(lambda: self._adjust_font(+2))
+        bar.addWidget(btn_font_up)
+
+        btn_op_down = _make_tool_btn("淡", "降低背景不透明度", 28)
+        btn_op_down.clicked.connect(lambda: self._adjust_opacity(-0.08))
+        bar.addWidget(btn_op_down)
+
+        btn_op_up = _make_tool_btn("濃", "提高背景不透明度", 28)
+        btn_op_up.clicked.connect(lambda: self._adjust_opacity(+0.08))
+        bar.addWidget(btn_op_up)
+
+        self._pin_btn = _make_tool_btn("釘", "固定工具列（停用滑鼠離開自動隱藏）", 28)
+        self._pin_btn.setCheckable(True)
+        self._pin_btn.setChecked(self._pinned_toolbar)
+        self._pin_btn.toggled.connect(self._on_toggle_pin)
+        bar.addWidget(self._pin_btn)
+
+        btn_close = _make_tool_btn("×", "隱藏至系統匣（背景服務仍繼續運作）", 28)
+        btn_close.clicked.connect(self.close)
+        bar.addWidget(btn_close)
+
+        tb_layout.addLayout(bar)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet("color: rgba(255,255,255,0.10);")
+        sep.setFixedHeight(1)
+        tb_layout.addWidget(sep)
+
+        root.addWidget(self._toolbar_wrap)
+
+        self._canvas = _CaptionCanvas(self)
+        self._canvas.setMouseTracking(True)
+        root.addWidget(self._canvas, 1)
+
+        self._grip = QSizeGrip(self)
+        self._grip.setFixedSize(14, 14)
+        self._grip.setStyleSheet("background: transparent;")
+        self._position_grip()
+
+    def _position_grip(self) -> None:
+        if hasattr(self, "_grip"):
+            self._grip.move(self.width() - self._grip.width() - 2, self.height() - self._grip.height() - 2)
+            self._grip.raise_()
+
+    def _show_toolbar(self) -> None:
+        self._hide_timer.stop()
+        if hasattr(self, "_toolbar_wrap") and not self._toolbar_wrap.isVisible():
+            self._toolbar_wrap.show()
+
+    def _maybe_auto_hide_toolbar(self) -> None:
+        if not self._auto_hide_toolbar or self._pinned_toolbar:
+            return
+        if self._starting or self._busy or self._last_error or not self._entries:
+            return
+        if not self.underMouse() and hasattr(self, "_toolbar_wrap"):
+            self._toolbar_wrap.hide()
+
+    def enterEvent(self, event) -> None:
+        self._show_toolbar()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._auto_hide_toolbar and not self._pinned_toolbar:
+            self._hide_timer.start()
+        super().leaveEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_grip()
+        if hasattr(self, "_canvas"):
+            self._canvas.update()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._position_grip()
+        self.visibility_changed.emit(True)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self.visibility_changed.emit(False)
+
+    def show_and_raise(self) -> None:
+        self._show_toolbar()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def prepare_quit(self) -> None:
+        self._allow_close = True
+        self.close()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        alpha = int(round(self._opacity * 255))
+        path = QPainterPath()
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        path.addRoundedRect(rect, 12, 12)
+        painter.fillPath(path, QColor(15, 17, 23, alpha))
+        painter.setPen(QPen(QColor(255, 255, 255, 36), 1))
+        painter.drawPath(path)
+
+    def _apply_styles(self) -> None:
+        if hasattr(self, "_theme_btn"):
+            self._theme_btn.setText(THEMES[self._theme]["label"])
+        if hasattr(self, "_canvas"):
+            self._canvas.set_config(self._font_size, self._show_original, self._theme)
+        self.update()
+
+    def _upsert_entry(self, data: dict) -> None:
+        state = data.get("state")
+        if state not in ("draft", "streaming", "final"):
+            return
+        sess = data.get("session_id", 0)
+        cid = data.get("id")
+        rev = int(data.get("revision") or 0)
+
+        for idx, existing in enumerate(self._entries):
+            if existing.get("session_id", 0) == sess and existing.get("id") == cid:
+                ex_state = existing.get("state")
+                ex_rev = int(existing.get("revision") or 0)
+                if ex_state == "final" and state != "final":
+                    return
+                if rev and ex_rev and rev < ex_rev and state != "final":
+                    return
+                merged = dict(existing)
+                merged.update(data)
+                if not str(data.get("zh_tw") or "").strip() and str(existing.get("zh_tw") or "").strip() and state != "final":
+                    merged["zh_tw"] = existing["zh_tw"]
+                self._entries[idx] = merged
+                return
+
+        self._entries.append(dict(data))
+        if len(self._entries) > self._max_entries:
+            self._entries = self._entries[-self._max_entries :]
+
+    def _on_caption(self, data: dict) -> None:
+        self._upsert_entry(data)
+        self._canvas.set_entries(self._entries)
+        if self._auto_hide_toolbar and not self._pinned_toolbar and not self.underMouse() and not self._hide_timer.isActive():
+            self._hide_timer.start()
+
+    def _on_ws_state(self, connected: bool) -> None:
+        self._ws_connected = bool(connected)
+
+    def _on_status(self, st: dict) -> None:
+        was_running = self._running
+        running = bool(st.get("running"))
+        starting = bool(st.get("starting"))
+        self._running = running
+        self._starting = starting
+        self._level_bar.set_level(float(st.get("level", 0.0)))
+
+        if running and not was_running and self._entries:
+            self._entries.clear()
+            self._canvas.set_placeholder("聆聽中…")
+            self._canvas.set_entries(self._entries)
+
+        if not self._busy:
+            if starting:
+                self._toggle_btn.setText("■ 取消")
+                self._toggle_btn.setEnabled(True)
+            elif running:
+                self._toggle_btn.setText("■ 停止")
+                self._toggle_btn.setEnabled(True)
+            else:
+                self._toggle_btn.setText("▶ 開始")
+                self._toggle_btn.setEnabled(True)
+
+        parts: list[str] = []
+        color = "#CBD5E1"
+        bg = "rgba(255,255,255,0.08)"
+
+        if starting:
+            parts.append("預熱中…")
+            color = "#FDE68A"
+        elif running:
+            parts.append("收音中")
+            color = "#86EFAC"
+            bg = "rgba(34,197,94,0.18)"
+        else:
+            parts.append("待機")
+
+        if running and not self._ws_connected:
+            parts.append("⚠ 字幕重連中")
+            color = "#FCD34D"
+            bg = "rgba(245,158,11,0.22)"
+
+        dropped = int(st.get("dropped_segments") or 0)
+        if st.get("backlog_warning") or dropped > 0:
+            parts.append(f"⚠ 積壓({dropped})" if dropped > 0 else "⚠ 佇列偏高")
+            color = "#FCD34D"
+            bg = "rgba(245,158,11,0.22)"
+        if st.get("degraded_cpu"):
+            parts.append("⚠ CPU 降級")
+            color = "#FCA5A5"
+            bg = "rgba(239,68,68,0.22)"
+
+        err = st.get("error")
+        self._last_error = str(err) if err else None
+        if err:
+            parts.append(f"⚠ {str(err)[:36]}")
+            color = "#FCA5A5"
+            bg = "rgba(239,68,68,0.22)"
+            self._show_toolbar()
+        elif st.get("last_translate_fallback") and running:
+            parts.append("⚠ 回退原文")
+            color = "#FCD34D"
+
+        if starting:
+            self._show_toolbar()
+
+        if self.width() >= 680 and running:
+            asr_ms = float(st.get("last_asr_ms") or 0.0)
+            tr_ms = float(st.get("last_translate_ms") or 0.0)
+            if asr_ms > 0 or tr_ms > 0:
+                parts.append(f"ASR {int(asr_ms)}ms / 譯 {int(tr_ms)}ms")
+
+        self._status_lbl.setText(" · ".join(parts))
+        style_key = (color, bg)
+        if style_key != self._last_status_style:
+            self._last_status_style = style_key
+            self._status_lbl.setStyleSheet(
+                f"color: {color}; font-size: 12px; padding: 2px 8px; background: {bg}; border-radius: 6px;"
+            )
+
+    def _on_action_error(self, message: str) -> None:
+        self._last_error = message
+        self._show_toolbar()
+        self._status_lbl.setText(f"錯誤: {message[:44]}")
+        style_key = ("#FCA5A5", "rgba(239,68,68,0.22)")
+        if style_key != self._last_status_style:
+            self._last_status_style = style_key
+            self._status_lbl.setStyleSheet(
+                "color: #FCA5A5; font-size: 12px; padding: 2px 8px;"
+                "background: rgba(239,68,68,0.22); border-radius: 6px;"
+            )
+
+    def _on_action_finished(self) -> None:
+        self._busy = False
+        self._toggle_btn.setEnabled(True)
+        if self._starting:
+            self._toggle_btn.setText("■ 取消")
+        elif self._running:
+            self._toggle_btn.setText("■ 停止")
+        else:
+            self._toggle_btn.setText("▶ 開始")
+
+    def _on_toggle_clicked(self) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self._toggle_btn.setEnabled(False)
+        target = "/v1/live/stop" if (self._running or self._starting) else "/v1/live/start"
+        if target.endswith("start"):
+            self._status_lbl.setText("預熱中…")
+
+        def _worker() -> None:
+            try:
+                timeout = 60.0 if target.endswith("start") else 10.0
+                with httpx.Client(timeout=timeout) as client:
+                    resp = client.post(self._base_url + target)
+                    if resp.status_code >= 400:
+                        detail = resp.text
+                        try:
+                            detail = resp.json().get("detail", detail)
+                        except Exception:
+                            pass
+                        self.action_error.emit(str(detail))
+                    else:
+                        self.status_received.emit(resp.json())
+            except Exception as exc:
+                self.action_error.emit(str(exc))
+            finally:
+                self.action_finished.emit()
+
+        threading.Thread(target=_worker, daemon=True, name="ui-action").start()
+
+    def _on_toggle_original(self, checked: bool) -> None:
+        self._show_original = bool(checked)
+        self._canvas.set_config(self._font_size, self._show_original, self._theme)
+
+    def _on_toggle_pin(self, checked: bool) -> None:
+        self._pinned_toolbar = bool(checked)
+        if self._pinned_toolbar:
+            self._show_toolbar()
+
+    def _cycle_theme(self) -> None:
+        idx = THEME_ORDER.index(self._theme) if self._theme in THEME_ORDER else 0
+        self._theme = THEME_ORDER[(idx + 1) % len(THEME_ORDER)]
+        self._apply_styles()
+
+    def _adjust_font(self, delta: int) -> None:
+        self._font_size = max(14, min(44, self._font_size + delta))
+        self._apply_styles()
+
+    def _adjust_opacity(self, delta: float) -> None:
+        self._opacity = max(0.35, min(0.98, round(self._opacity + delta, 2)))
+        self.update()
+
+    def _poll_status_loop(self) -> None:
+        with httpx.Client(timeout=2.0) as client:
+            while not self._stop_evt.is_set():
+                try:
+                    resp = client.get(f"{self._base_url}/v1/live/status")
+                    if resp.status_code == 200:
+                        self.status_received.emit(resp.json())
+                except Exception:
+                    pass
+                self._stop_evt.wait(0.15)
+
+    def _ws_loop(self) -> None:
+        asyncio.run(self._ws_async())
+
+    async def _ws_async(self) -> None:
+        while not self._stop_evt.is_set():
+            try:
+                async with websockets.connect(self._ws_url, ping_interval=20, ping_timeout=20) as ws:
+                    if self._stop_evt.is_set():
+                        return
+                    self.ws_state_changed.emit(True)
+                    while not self._stop_evt.is_set():
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            continue
+                        if isinstance(raw, str):
+                            try:
+                                data = json.loads(raw)
+                                if isinstance(data, dict) and not self._stop_evt.is_set():
+                                    self.caption_received.emit(data)
+                            except json.JSONDecodeError:
+                                pass
+            except RuntimeError:
+                return
+            except Exception:
+                if not self._stop_evt.is_set():
+                    try:
+                        self.ws_state_changed.emit(False)
+                    except RuntimeError:
+                        return
+                await asyncio.sleep(0.5)
+            else:
+                if not self._stop_evt.is_set():
+                    try:
+                        self.ws_state_changed.emit(False)
+                    except RuntimeError:
+                        return
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.position().y() <= 40:
+            self._show_toolbar()
+        if self._drag_pos is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_pos = None
+        event.accept()
+
+    def _save_geometry_and_prefs(self) -> None:
+        try:
+            cfg = load_config()
+            ov = cfg.setdefault("overlay", {})
+            pos = self.pos()
+            ov["x"] = int(pos.x())
+            ov["y"] = int(pos.y())
+            ov["width"] = int(self.width())
+            ov["height"] = int(self.height())
+            ov["font_size"] = int(self._font_size)
+            ov["opacity"] = round(float(self._opacity), 2)
+            ov["show_original"] = bool(self._show_original)
+            ov["theme"] = self._theme
+            ov["auto_hide_toolbar"] = bool(self._auto_hide_toolbar)
+            ov["pinned_toolbar"] = bool(self._pinned_toolbar)
+            save_config(cfg)
+        except Exception:
+            pass
+
+    def closeEvent(self, event) -> None:
+        if not self._allow_close:
+            self._save_geometry_and_prefs()
+            self.hide()
+            self.hidden_by_user.emit()
+            event.ignore()
+            return
+        if not self._closing:
+            self._closing = True
+            self._stop_evt.set()
+            self._save_geometry_and_prefs()
+        event.accept()
