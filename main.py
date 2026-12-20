@@ -5,28 +5,62 @@ from __future__ import annotations
 import argparse
 import ctypes
 import logging
+import os
 import sys
 import threading
 import time
 import uuid
-import webbrowser
 
 import httpx
 import uvicorn
-from PySide6.QtCore import QObject, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPixmap
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from api import app as fastapi_app
 from core import load_config
+from ui.desktop_app import (
+    get_app_data_dir,
+    get_autostart_enabled,
+    get_icon_path,
+    install_shortcuts,
+    open_console_app_window,
+    set_autostart_enabled,
+    set_windows_app_id,
+)
 from ui.overlay import SubtitleOverlay
 
 logger = logging.getLogger(__name__)
 
 ERROR_ALREADY_EXISTS = 183
+_STDIO_LOG_HANDLE = None
+
+
+def _ensure_stdio_for_pythonw() -> None:
+    """Redirect None stdout/stderr under pythonw.exe so Uvicorn's DefaultFormatter never crashes on isatty()."""
+    global _STDIO_LOG_HANDLE
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        log_dir = get_app_data_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handle = open(log_dir / "app.log", "a", encoding="utf-8", buffering=1)
+    except Exception:
+        handle = open(os.devnull, "a", encoding="utf-8")
+    _STDIO_LOG_HANDLE = handle
+    if sys.stdout is None:
+        sys.stdout = handle
+    if sys.stderr is None:
+        sys.stderr = handle
 
 
 def _build_tray_icon() -> QIcon:
+    ico_path = get_icon_path()
+    if ico_path.is_file():
+        loaded = QIcon(str(ico_path))
+        if not loaded.isNull():
+            return loaded
+
     pixmap = QPixmap(32, 32)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
@@ -124,12 +158,14 @@ class ApplicationController(QObject):
     show_overlay_requested = Signal()
     hide_overlay_requested = Signal()
     quit_requested = Signal()
+    tray_message_requested = Signal(str, str, int)
 
     def __init__(
         self,
         qt_app: QApplication,
         overlay: SubtitleOverlay,
         base_url: str,
+        app_icon: QIcon,
     ) -> None:
         super().__init__(qt_app)
         self._qt_app = qt_app
@@ -142,24 +178,38 @@ class ApplicationController(QObject):
         self.show_overlay_requested.connect(self._on_show_overlay)
         self.hide_overlay_requested.connect(self._on_hide_overlay)
         self.quit_requested.connect(self.request_quit)
+        self.tray_message_requested.connect(self._show_tray_message)
 
         overlay.visibility_changed.connect(self._on_visibility_changed)
         overlay.hidden_by_user.connect(self._on_hidden_by_user)
 
-        self._tray = QSystemTrayIcon(_build_tray_icon(), qt_app)
-        self._tray.setToolTip("PrivateTranslator 本機翻譯內核")
+        self._tray = QSystemTrayIcon(app_icon, qt_app)
+        self._tray.setToolTip("PrivateTranslator")
 
         menu = QMenu()
+        menu.aboutToShow.connect(self._sync_autostart_check)
+
+        open_action = menu.addAction("開啟 PrivateTranslator 主視窗")
+        open_font = open_action.font()
+        open_font.setBold(True)
+        open_action.setFont(open_font)
+        open_action.triggered.connect(self._open_console)
+
         self._toggle_action = menu.addAction("顯示／隱藏字幕浮窗")
         self._toggle_action.triggered.connect(self._toggle_overlay)
 
-        console_action = menu.addAction("開啟網頁控制台")
-        console_action.triggered.connect(
-            lambda: QDesktopServices.openUrl(QUrl(f"{self._base_url}/control/"))
-        )
-
         stop_live_action = menu.addAction("停止即時翻譯")
         stop_live_action.triggered.connect(self._stop_live_async)
+
+        menu.addSeparator()
+
+        self._autostart_action = menu.addAction("開機自動啟動")
+        self._autostart_action.setCheckable(True)
+        self._autostart_action.setChecked(get_autostart_enabled())
+        self._autostart_action.triggered.connect(self._on_toggle_autostart)
+
+        shortcut_action = menu.addAction("建立桌面與開始功能表捷徑")
+        shortcut_action.triggered.connect(self._on_install_shortcuts)
 
         menu.addSeparator()
         quit_action = menu.addAction("結束 PrivateTranslator")
@@ -176,6 +226,71 @@ class ApplicationController(QObject):
             "is_visible": lambda: self._overlay_visible,
         }
 
+    def _show_tray_message(self, title: str, message: str, icon_kind: int) -> None:
+        if self._tray.isVisible():
+            self._tray.showMessage(title, message, QSystemTrayIcon.MessageIcon(icon_kind), 4000)
+
+    def _sync_autostart_check(self) -> None:
+        try:
+            enabled = get_autostart_enabled()
+        except Exception:
+            enabled = False
+        blocked = self._autostart_action.blockSignals(True)
+        self._autostart_action.setChecked(enabled)
+        self._autostart_action.blockSignals(blocked)
+
+    def _on_toggle_autostart(self, checked: bool) -> None:
+        try:
+            actual = set_autostart_enabled(bool(checked))
+            blocked = self._autostart_action.blockSignals(True)
+            self._autostart_action.setChecked(actual)
+            self._autostart_action.blockSignals(blocked)
+            msg = (
+                "已開啟開機自動啟動（開機時將常駐於系統匣）。"
+                if actual
+                else "已關閉開機自動啟動。"
+            )
+            self._show_tray_message(
+                "PrivateTranslator",
+                msg,
+                int(QSystemTrayIcon.MessageIcon.Information),
+            )
+        except Exception as exc:
+            logger.warning("Failed to toggle autostart: %r", exc)
+            self._sync_autostart_check()
+            self._show_tray_message(
+                "PrivateTranslator",
+                f"無法更新開機自動啟動設定：{exc}",
+                int(QSystemTrayIcon.MessageIcon.Warning),
+            )
+
+    def _on_install_shortcuts(self) -> None:
+        def _worker() -> None:
+            try:
+                install_shortcuts(desktop=True, start_menu=True)
+                self.tray_message_requested.emit(
+                    "PrivateTranslator",
+                    "已建立桌面與開始功能表捷徑，右鍵可釘選到工作列。",
+                    int(QSystemTrayIcon.MessageIcon.Information),
+                )
+            except Exception as exc:
+                logger.warning("Shortcut creation failed: %r", exc)
+                self.tray_message_requested.emit(
+                    "PrivateTranslator",
+                    f"建立捷徑失敗：{exc}",
+                    int(QSystemTrayIcon.MessageIcon.Warning),
+                )
+
+        threading.Thread(target=_worker, daemon=True, name="tray-shortcuts").start()
+
+    def _open_console(self) -> None:
+        url = f"{self._base_url}/control/"
+        threading.Thread(
+            target=lambda: open_console_app_window(url),
+            daemon=True,
+            name="tray-open-console",
+        ).start()
+
     def _on_visibility_changed(self, visible: bool) -> None:
         self._overlay_visible = bool(visible)
 
@@ -184,7 +299,7 @@ class ApplicationController(QObject):
             self._hint_shown = True
             self._tray.showMessage(
                 "PrivateTranslator",
-                "字幕浮窗已隱藏至系統匣，背景服務與網頁控制台仍持續運行。",
+                "字幕浮窗已隱藏至系統匣，背景服務與主視窗仍持續運行。",
                 QSystemTrayIcon.MessageIcon.Information,
                 4000,
             )
@@ -210,7 +325,7 @@ class ApplicationController(QObject):
             QSystemTrayIcon.ActivationReason.DoubleClick,
             QSystemTrayIcon.ActivationReason.Trigger,
         ):
-            self._toggle_overlay()
+            self._open_console()
 
     def _stop_live_async(self) -> None:
         def _worker() -> None:
@@ -248,6 +363,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _ensure_stdio_for_pythonw()
+    set_windows_app_id()
     args = _parse_args(sys.argv[1:] if argv is None else argv)
 
     cfg = load_config()
@@ -272,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:
                 logger.warning("Failed to request overlay show on running instance: %r", exc)
         if args.open_console:
-            webbrowser.open(f"{base_url}/control/")
+            open_console_app_window(f"{base_url}/control/")
         return 0
 
     server: uvicorn.Server | None = None
@@ -311,16 +428,24 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         qt_app = QApplication(sys.argv)
+        qt_app.setApplicationName("PrivateTranslator")
+        app_icon = _build_tray_icon()
+        qt_app.setWindowIcon(app_icon)
         qt_app.setQuitOnLastWindowClosed(False)
 
         overlay = SubtitleOverlay(host=host, port=port)
-        controller = ApplicationController(qt_app=qt_app, overlay=overlay, base_url=base_url)
+        controller = ApplicationController(
+            qt_app=qt_app,
+            overlay=overlay,
+            base_url=base_url,
+            app_icon=app_icon,
+        )
         _ = controller  # keep strong reference alive during Qt event loop
 
         if not args.no_overlay:
             overlay.show_and_raise()
         if args.open_console:
-            webbrowser.open(f"{base_url}/control/")
+            open_console_app_window(f"{base_url}/control/")
 
         rc = qt_app.exec()
     finally:

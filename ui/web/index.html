@@ -3,7 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>即時字幕 · PrivateTranslator</title>
+<title>PrivateTranslator</title>
+<link rel="icon" href="./favicon.ico">
+<link rel="manifest" href="./manifest.webmanifest">
 <script defer src="./kernel.js"></script>
 <script defer src="./app.js"></script>
 <style>
@@ -185,6 +187,13 @@ dd { margin:0; text-align:right }
 .prov-test { margin-top:10px; padding:8px 12px; border-radius:8px; font-size:13px; background:#f8f9fa; border:1px solid var(--line); overflow-wrap:anywhere }
 .prov-test.ok { background:#ecfdf5; border-color:#a7f3d0; color:#065f46 }
 .prov-test.err { background:#fef2f2; border-color:#fecaca; color:#991b1b }
+.env-pills { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px }
+.env-pill { display:inline-flex; align-items:center; gap:6px; font-size:13px; padding:4px 10px; border-radius:999px; background:#f4f6f8; border:1px solid var(--line); color:var(--ink) }
+.env-pill.dot::before { width:8px; height:8px }
+details.adv-box { margin-top:14px; border:1px solid var(--line); border-radius:9px; padding:10px 12px; background:#fafbfc }
+details.adv-box > summary { cursor:pointer; font-size:13px; font-weight:600; color:#49525c; user-select:none }
+details.adv-box[open] > summary { margin-bottom:10px; padding-bottom:8px; border-bottom:1px solid var(--line) }
+details.adv-box dl { margin:0; font-size:13px }
 @media(max-width:600px) { .prov-grid { grid-template-columns:1fr } }
 .gloss-add { display:grid; grid-template-columns:1fr 1fr auto; gap:8px; margin-top:14px }
 .gloss-add input { height:36px; border:1px solid #dce0e4; border-radius:7px; padding:0 10px }
@@ -308,7 +317,7 @@ dd { margin:0; text-align:right }
     <div class="row">
       <button id="connection" class="dot" title="查看系統診斷" aria-haspopup="dialog"><span id="connectionText">尚未連線</span></button>
       <button id="showOverlayBtn" class="outline" type="button" title="顯示桌面字幕浮窗">顯示浮窗</button>
-      <button id="openProviders" class="outline" type="button" aria-haspopup="dialog">雲端／模型</button>
+      <button id="openProviders" class="outline" type="button" aria-haspopup="dialog">模型設定</button>
       <button id="openGlossary" class="outline" aria-haspopup="dialog">術語表</button>
       <button id="help" class="outline" aria-label="使用說明" aria-haspopup="dialog">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M9.3 9a2.8 2.8 0 1 1 4.4 2.4c-1 .7-1.7 1-1.7 2.2M12 17h.01"/></svg>
@@ -356,7 +365,7 @@ dd { margin:0; text-align:right }
       <div class="row spread" id="liveEngineRow">
         辨識引擎
         <select id="liveEngine" class="outline" aria-label="即時辨識引擎" style="max-width:210px">
-          <option value="sensevoice">SenseVoice（預設）</option>
+          <option value="sensevoice">SenseVoice</option>
           <option value="nemotron">Nemotron 3.5 串流（實驗性）</option>
         </select>
       </div>
@@ -425,14 +434,14 @@ dd { margin:0; text-align:right }
     <div class="panel tr-pane">
       <div class="row spread">
         <h2>日文原文</h2>
-        <span id="trModelHint" class="tr-meta">精翻模型：GalTransl-v4-4B</span>
+        <span id="trModelHint" class="tr-meta">目前模型：GalTransl-v4-4B</span>
       </div>
       <div id="trLiveBusy" class="tr-hint" hidden>即時字幕運行中（共用 GPU 顯存），停止收音後才能使用文字精翻。</div>
       <textarea id="trInput" class="tr-textarea" lang="ja" placeholder="貼上日文對白、台詞或多段落文字（空白行會保留）…"></textarea>
       <div class="tr-opts">
-        <select id="trMode" aria-label="翻譯模式">
-          <option value="quality">精翻（GalTransl-4B）</option>
-          <option value="live">快速（Sakura-1.5B）</option>
+        <select id="trMode" aria-label="翻譯模型">
+          <option value="quality">GalTransl-v4-4B</option>
+          <option value="live">Sakura-1.5B</option>
         </select>
         <label class="tr-toggle"><input id="trUseGlossary" type="checkbox" checked>套用術語表</label>
         <label class="tr-toggle"><input id="trKeepContext" type="checkbox" checked>保留上文</label>
@@ -476,13 +485,13 @@ dd { margin:0; text-align:right }
       </div>
       <div class="tr-opts">
         <select id="fileMode" aria-label="翻譯模型">
-          <option value="quality">翻譯：精翻（GalTransl-4B）</option>
-          <option value="live">翻譯：快速（Sakura-1.5B）</option>
+          <option value="quality">GalTransl-v4-4B</option>
+          <option value="live">Sakura-1.5B</option>
         </select>
         <label id="fileAsrWrap" class="row" hidden>
           <select id="fileAsrMode" aria-label="辨識引擎">
-            <option value="quality">辨識：Kotoba 精準（慢）</option>
-            <option value="fast">辨識：SenseVoice 快速</option>
+            <option value="quality">Kotoba 精準</option>
+            <option value="fast">SenseVoice 快速</option>
           </select>
         </label>
         <label id="fileEncodingWrap" class="row" hidden>
@@ -543,60 +552,64 @@ dd { margin:0; text-align:right }
   </section>
 </main>
 <dialog id="providerDialog" aria-labelledby="providerTitle">
-  <h2 id="providerTitle">雲端／模型引擎設定</h2>
-  <p style="margin-top:6px;font-size:13px">支援本機 Ollama 與任何 OpenAI-compatible HTTPS 端點（Modal Serverless GPU、自訂商業／私有 API）。Google Colab 300 Units 建議使用 <code>cloud/colab_batch_translate.ipynb</code> 進行 Google Drive 互動式批次精翻。API Key 與端點綁定並保存於本機 <code>secrets.local.json</code>，不會寫入 <code>config.json</code>。</p>
-  <div id="provPrivacyWarn" class="tr-hint" style="margin-top:10px" hidden>⚠ 隱私提醒：遠端引擎會將待譯原文、當次上文與命中的術語傳送至外部 HTTPS 端點。切換至遠端時系統將自動隔離並清空本機上文。</div>
+  <h2 id="providerTitle">模型設定</h2>
+  <div id="envHealthBar" class="env-pills" aria-label="環境健康檢查"></div>
+  <div id="provPrivacyWarn" class="tr-hint" style="margin-top:10px" hidden>⚠ 隱私提醒：遠端模型會將待譯原文、當次上文與命中的術語傳送至外部 HTTPS 端點。切換至遠端時系統將自動隔離並清空本機上文。</div>
   <div class="prov-grid">
-    <label class="prov-field">即時字幕／快速模式引擎
+    <label class="prov-field">即時字幕模型
       <select id="provLiveSelect"></select>
     </label>
-    <label class="prov-field">文字精翻／檔案翻譯引擎
+    <label class="prov-field">文字／檔案翻譯模型
       <select id="provQualitySelect"></select>
     </label>
   </div>
-  <div class="prov-section">
-    <div class="row spread" style="gap:10px">
-      <label class="prov-field" style="flex:1">編輯設定檔（Profile）
-        <select id="provEditSelect"></select>
-      </label>
+  <details id="provAdvanced" class="adv-box">
+    <summary>進階設定（編輯模型、遠端網址、金鑰與逾時）</summary>
+    <p style="margin-top:2px;font-size:12px">支援本機 Ollama 與任何 OpenAI-compatible HTTPS 端點。Google Colab 建議使用 <code>cloud/colab_batch_translate.ipynb</code> 批次精翻。API Key 會與端點綁定並保存於本機 <code>secrets.local.json</code>，不會寫入 <code>config.json</code>。</p>
+    <div class="prov-section" style="margin-top:10px">
+      <div class="row spread" style="gap:10px">
+        <label class="prov-field" style="flex:1">編輯設定檔
+          <select id="provEditSelect"></select>
+        </label>
+      </div>
+      <div class="prov-grid">
+        <label class="prov-field">顯示名稱
+          <input id="provName" type="text" placeholder="例：Sakura-14B">
+        </label>
+        <label class="prov-field">連線類型
+          <select id="provKind">
+            <option value="ollama">本機 Ollama</option>
+            <option value="openai_compat">遠端 OpenAI-compatible（HTTPS API）</option>
+          </select>
+        </label>
+        <label class="prov-field full">端點網址（Base URL）
+          <input id="provUrl" type="url" placeholder="https://your-endpoint.example.com/v1">
+        </label>
+        <label class="prov-field">模型 ID（Model）
+          <input id="provModel" type="text" placeholder="例：sakura-14b 或 sakura-1.5b:latest">
+        </label>
+        <label class="prov-field">提示詞風格
+          <select id="provPromptStyle">
+            <option value="sakura">Sakura 日文（輕小說／即時）</option>
+            <option value="galtransl">GalTransl 日文（視覺小說精翻）</option>
+            <option value="general">通用多語（英／韓／日／歐語）</option>
+          </select>
+        </label>
+        <label class="prov-field">批次／精翻逾時（秒）
+          <input id="provTimeout" type="number" min="2" max="300" step="1">
+        </label>
+        <label class="prov-field">即時逾時（秒）
+          <input id="provLiveTimeout" type="number" min="0.5" max="60" step="0.5">
+        </label>
+        <label class="prov-field full">API Key / Bearer Token（<span id="provKeyStatus">未設定</span>）
+          <input id="provApiKey" type="password" autocomplete="off" placeholder="輸入新金鑰以覆寫（留空則保留原金鑰）">
+        </label>
+        <label class="tr-toggle"><input id="provClearKey" type="checkbox">清除此設定檔金鑰</label>
+        <label class="tr-toggle"><input id="provFallback" type="checkbox" checked>遠端連線中斷或逾時時自動回退本機模型（驗證錯誤不回退）</label>
+      </div>
     </div>
-    <div class="prov-grid">
-      <label class="prov-field">顯示名稱
-        <input id="provName" type="text" placeholder="例：Google Colab L4">
-      </label>
-      <label class="prov-field">引擎類型
-        <select id="provKind">
-          <option value="ollama">本機 Ollama</option>
-          <option value="openai_compat">遠端 OpenAI-compatible（Modal／HTTPS API）</option>
-        </select>
-      </label>
-      <label class="prov-field full">端點網址（Base URL）
-        <input id="provUrl" type="url" placeholder="https://your-endpoint.example.com/v1（Modal 部署後貼上）">
-      </label>
-      <label class="prov-field">模型名稱（Model）
-        <input id="provModel" type="text" placeholder="例：sakura-14b 或 sakura-1.5b:latest">
-      </label>
-      <label class="prov-field">提示詞風格
-        <select id="provPromptStyle">
-          <option value="sakura">Sakura 日文（輕小說／即時）</option>
-          <option value="galtransl">GalTransl 日文（視覺小說精翻）</option>
-          <option value="general">通用多語（英／韓／日／歐語）</option>
-        </select>
-      </label>
-      <label class="prov-field">批次／精翻逾時（秒）
-        <input id="provTimeout" type="number" min="2" max="300" step="1">
-      </label>
-      <label class="prov-field">即時逾時（秒）
-        <input id="provLiveTimeout" type="number" min="0.5" max="60" step="0.5">
-      </label>
-      <label class="prov-field full">API Key / Bearer Token（<span id="provKeyStatus">未設定</span>）
-        <input id="provApiKey" type="password" autocomplete="off" placeholder="輸入新金鑰以覆寫（留空則保留原金鑰）">
-      </label>
-      <label class="tr-toggle"><input id="provClearKey" type="checkbox">清除此設定檔金鑰</label>
-      <label class="tr-toggle"><input id="provFallback" type="checkbox" checked>遠端連線中斷或逾時時自動回退本機模型（驗證錯誤不回退）</label>
-    </div>
-    <div id="provTestResult" class="prov-test" hidden></div>
-  </div>
+  </details>
+  <div id="provTestResult" class="prov-test" hidden></div>
   <form method="dialog" class="row spread">
     <button class="outline" type="button" id="provTest">測試連線</button>
     <div class="row">
@@ -623,19 +636,19 @@ dd { margin:0; text-align:right }
   </form>
 </dialog>
 <dialog id="diagnostics" aria-labelledby="diagTitle">
-  <h2 id="diagTitle">系統診斷</h2>
+  <h2 id="diagTitle">系統狀態與診斷</h2>
   <div id="details"></div>
   <form method="dialog" class="row"><button class="outline">關閉</button></form>
 </dialog>
 <dialog id="instructions" aria-labelledby="helpTitle">
   <h2 id="helpTitle">使用說明</h2>
   <ol>
-    <li>執行 Start-Console.cmd 或從浮窗開啟「控制台」。直接開啟 HTML 只能預覽範例。</li>
+    <li>從桌面或開始功能表開啟 <strong>PrivateTranslator</strong>（可對圖示按右鍵釘選到工作列）。直接開啟 HTML 只能預覽範例。</li>
     <li>按「開始收音」，等模型就緒再播放日文影音。切換 Windows 預設輸出裝置後，請停止再重新收音。</li>
-    <li>點選紀錄回看字幕，按「返回即時」看最新一句。字級與原文開關只影響網頁，浮窗可另行調整。</li>
+    <li>點選紀錄回看字幕，按「返回即時」看最新一句。右下角系統匣圖示可開關「開機自動啟動」（預設關閉）或顯示／隱藏桌面浮窗。</li>
   </ol>
-  <p>網頁與浮窗共用收音，關閉分頁仍會收音。斷線期間的字幕不會補傳。點選右上角的連線狀態可查看診斷。</p>
-  <p>重新整理或關閉分頁會清除紀錄。每次收音從零計時，匯出與清除都涵蓋所選場次的全部字幕，不受搜尋影響。</p>
+  <p>主視窗與字幕浮窗共用背景服務，關閉視窗仍會繼續常駐。點選右上角連線狀態可查看系統狀態與進階技術數據。</p>
+  <p>重新整理或關閉視窗會清除即時紀錄。每次收音從零計時，匯出與清除都涵蓋所選場次的全部字幕，不受搜尋影響。</p>
   <p class="credit">預覽照片 <a href="https://commons.wikimedia.org/wiki/File:鎌倉高校前駅20190626-P1030485.jpg" target="_blank" rel="noreferrer">〈鎌倉高校前駅〉</a> くろふね · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>（依視窗裁切顯示）</p>
   <form method="dialog" class="row"><button class="outline">關閉</button></form>
 </dialog>

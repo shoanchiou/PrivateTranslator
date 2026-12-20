@@ -1,13 +1,13 @@
-"""Windows double-click entry for the shared local kernel and web console."""
+"""Windows double-click entry for the shared local kernel and standalone console window."""
 import http.client
 import json
 import socket
 import subprocess
 import sys
 import time
-import webbrowser
 
 from core import PROJECT_ROOT, load_config
+from ui.desktop_app import open_console_app_window
 
 
 def port_free(host: str, port: int) -> bool:
@@ -32,7 +32,7 @@ def ready(host: str, port: int) -> bool:
             response.status != 200
             or not isinstance(data, dict)
             or data.get("status") != "ok"
-            or (app_id is not None and app_id != "PrivateTranslator")
+            or app_id != "PrivateTranslator"
             or not all(isinstance(data.get(k), dict) for k in ("asr", "translator", "live"))
             or not isinstance(data["live"].get("running"), bool)
         ):
@@ -64,7 +64,7 @@ def main() -> int:
                     | getattr(subprocess, "DETACHED_PROCESS", 0)
                 )
             child = subprocess.Popen(
-                [sys.executable, str(PROJECT_ROOT / "main.py")],
+                [sys.executable, str(PROJECT_ROOT / "main.py"), "--no-overlay"],
                 cwd=str(PROJECT_ROOT),
                 creationflags=creationflags,
                 close_fds=True,
@@ -79,8 +79,8 @@ def main() -> int:
             time.sleep(0.3)
 
     print(f"控制台 {url}", flush=True)
-    if not webbrowser.open(url):
-        print("無法自動開啟瀏覽器，請手動開啟上方網址。", flush=True)
+    if not open_console_app_window(url):
+        print("無法自動開啟視窗，請手動開啟上方網址。", flush=True)
         return 1
     return 0
 

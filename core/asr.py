@@ -347,14 +347,23 @@ class ASREngine:
         return text
 
     def get_status(self) -> dict:
+        sensevoice_ready = bool(
+            self.sensevoice_model_path
+            and os.path.isfile(self.sensevoice_model_path)
+            and self.sensevoice_tokens_path
+            and os.path.isfile(self.sensevoice_tokens_path)
+        )
+        whisper_ready = bool(self.model_path and os.path.isdir(self.model_path))
         return {
             "loaded": self.loaded,
             "backend": self._last_backend,
             "sensevoice_model_path": self.sensevoice_model_path,
             "sensevoice_loaded": self._sv_recognizer is not None,
+            "sensevoice_ready": sensevoice_ready,
             "sensevoice_use_itn": self.sensevoice_use_itn,
             "whisper_model_path": self.model_path,
             "whisper_loaded": self._whisper_model is not None,
+            "whisper_ready": whisper_ready,
             "device": self.device,
             "compute_type": self.compute_type,
             "cpu_threads": self.cpu_threads,

@@ -359,50 +359,114 @@
     toast("已清除此場字幕");
   };
   $("help").onclick = () => $("instructions").showModal();
+  function renderEnvHealthBar() {
+    const bar = $("envHealthBar");
+    if (!bar) return;
+    const makePill = (label, state, suffix = "") => {
+      const pill = element("span", suffix ? `${label}：${suffix}` : label);
+      pill.className = "env-pill dot";
+      pill.dataset.state = state;
+      return pill;
+    };
+    const ollamaState = !health
+      ? "pending"
+      : (health.env?.ollama_ok || health.translator?.ollama_reachable === true)
+        ? "ok"
+        : "error";
+    const asrState = !health
+      ? "pending"
+      : (health.env?.sensevoice_ok !== false && health.asr)
+        ? "ok"
+        : "error";
+    const vadState = !health
+      ? "pending"
+      : (health.env?.vad_ok !== false)
+        ? "ok"
+        : "error";
+    bar.replaceChildren(
+      makePill("Ollama", ollamaState, ollamaState === "ok" ? "正常" : ollamaState === "error" ? "未連線" : "檢查中"),
+      makePill("語音辨識", asrState, asrState === "ok" ? "就緒" : asrState === "error" ? "缺少模型" : "檢查中"),
+      makePill("VAD 偵測", vadState, vadState === "ok" ? "就緒" : vadState === "error" ? "缺少模型" : "檢查中")
+    );
+  }
+  function syncModelLabels() {
+    const tr = health?.translator;
+    const qualName = tr?.quality_provider_name || "GalTransl-v4-4B";
+    const liveName = tr?.live_provider_name || "Sakura-1.5B";
+    for (const selId of ["trMode", "fileMode"]) {
+      const sel = $(selId);
+      const qOpt = sel?.querySelector?.('option[value="quality"]');
+      const lOpt = sel?.querySelector?.('option[value="live"]');
+      if (qOpt && qOpt.textContent !== qualName) qOpt.textContent = qualName;
+      if (lOpt && lOpt.textContent !== liveName) lOpt.textContent = liveName;
+    }
+  }
   const connectionName = { online: "已連線", offline: "離線", connecting: "連線中" };
   function diagnose() {
     const dl = document.createElement("dl");
     const add = (key, value) => dl.append(element("dt", key), element("dd", value ?? "—"));
-    add("本機 API", connectionName[api]);
+    const advDl = document.createElement("dl");
+    const addAdv = (key, value) => advDl.append(element("dt", key), element("dd", value ?? "—"));
+
+    add("本機服務", connectionName[api]);
     add("字幕串流", connectionName[ws]);
     if (failure) add("操作失敗", failure);
     if (available()) {
-      add("收音", $("status").textContent);
-      if (live.asr_engine) add("即時辨識引擎", live.asr_engine === "nemotron" ? "Nemotron 3.5 串流" : "SenseVoice");
-      add("待處理片段", [live.queue_size, live.queue_maxsize].join(" / "));
-      add("捨棄片段", live.dropped_segments);
+      const asr = health?.asr;
+      const tr = health?.translator;
+      if (tr) {
+        add("Ollama", tr.ollama_reachable == null ? "檢查中" : tr.ollama_reachable ? "正常" : "未連線");
+        add("即時字幕模型", tr.live_provider_name || tr.live_model);
+        add("文字／檔案模型", tr.quality_provider_name || tr.quality_model);
+        if (tr.circuit_open) add("翻譯暫停原因", tr.circuit_reason || "尚未回報");
+      }
+      if (asr) {
+        add("語音辨識", health?.env?.sensevoice_ok === false ? "缺少模型" : asr.loaded ? "已載入" : "就緒（待命）");
+      }
+      if (health?.env) {
+        add("VAD 偵測", health.env.vad_ok ? "就緒" : "缺少模型");
+      }
+      add("收音狀態", $("status").textContent);
+      if (live.error && !(tr?.circuit_open && live.error.startsWith("翻譯失敗"))) add("錯誤", live.error);
+      if (live.degraded_cpu) add("改用 CPU", live.degraded_reason);
+
+      if (live.asr_engine) addAdv("即時辨識引擎", live.asr_engine === "nemotron" ? "Nemotron 3.5 串流" : "SenseVoice");
+      addAdv("待處理片段", [live.queue_size, live.queue_maxsize].join(" / "));
+      addAdv("捨棄片段", live.dropped_segments);
       if (live.telemetry) {
         const t = live.telemetry;
         const fmt = stat => stat && stat.p50 != null ? `${stat.p50} / ${stat.p95} ms` : "—";
-        add("VAD 等待 (P50/P95)", fmt(t.vad_wait_ms));
-        add("ASR 耗時 (P50/P95)", fmt(t.asr_ms));
-        add("首字 TTFT (P50/P95)", fmt(t.ttft_ms));
-        add("後端完成延遲 (P50/P95)", fmt(t.total_ms));
-        add("強制切段／譯佇捨棄", `${t.forced_split_count ?? 0} / ${t.translate_dropped ?? 0}`);
+        addAdv("VAD 等待 (P50/P95)", fmt(t.vad_wait_ms));
+        addAdv("ASR 耗時 (P50/P95)", fmt(t.asr_ms));
+        addAdv("首字 TTFT (P50/P95)", fmt(t.ttft_ms));
+        addAdv("後端完成延遲 (P50/P95)", fmt(t.total_ms));
+        addAdv("強制切段／譯佇捨棄", `${t.forced_split_count ?? 0} / ${t.translate_dropped ?? 0}`);
       }
-      add("音訊溢位", live.raw_overflow_count);
-      add("最近辨識", live.last_asr_ms ? live.last_asr_ms + " ms" : "—");
-      add("最近翻譯", live.last_translate_ms ? live.last_translate_ms + " ms" : "—");
-      if (live.error && !(health?.translator?.circuit_open && live.error.startsWith("翻譯失敗"))) add("錯誤", live.error);
-      if (live.degraded_cpu) add("改用 CPU", live.degraded_reason);
-      const asr = health?.asr;
-      const tr = health?.translator;
+      addAdv("音訊溢位", live.raw_overflow_count);
+      addAdv("最近辨識", live.last_asr_ms ? live.last_asr_ms + " ms" : "—");
+      addAdv("最近翻譯", live.last_translate_ms ? live.last_translate_ms + " ms" : "—");
       if (asr) {
-        if (asr.backend) add("辨識引擎", asr.backend === "sensevoice" ? "SenseVoice" : asr.backend);
-        add("語音辨識", asr.loaded ? "已載入" : "尚未載入");
-        add("辨識裝置", [asr.device, asr.compute_type].join(" · "));
-        if (asr.last_error) add("辨識錯誤", asr.last_error);
+        if (asr.backend) addAdv("辨識後端", asr.backend === "sensevoice" ? "SenseVoice" : asr.backend);
+        addAdv("辨識裝置", [asr.device, asr.compute_type].join(" · "));
+        if (asr.last_error) addAdv("辨識錯誤", asr.last_error);
       }
       if (tr) {
-        if (tr.circuit_open) add("翻譯暫停原因", tr.circuit_reason || "尚未回報");
-        add("Ollama", tr.ollama_reachable == null ? "未知" : tr.ollama_reachable ? "可連線" : "無法連線");
-        add("即時模型", tr.live_model);
-        add("使用中模型", tr.active_model || "無");
-        for (const model of tr.vram_status || []) add("GPU 載入比例", model.name + " · " + model.gpu_pct + "%");
+        addAdv("即時模型 ID", tr.live_model);
+        addAdv("使用中模型 ID", tr.active_model || "無");
+        for (const model of tr.vram_status || []) addAdv("GPU 載入比例", model.name + " · " + model.gpu_pct + "%");
       }
       if (!health) add("模型狀態", "等待回報");
     }
-    $("details").replaceChildren(dl);
+
+    const nodes = [dl];
+    if (advDl.children.length > 0) {
+      const advDetails = document.createElement("details");
+      advDetails.className = "adv-box";
+      const summaryEl = element("summary", "進階技術數據");
+      advDetails.append(summaryEl, advDl);
+      nodes.push(advDetails);
+    }
+    $("details").replaceChildren(...nodes);
   }
   $("connection").onclick = () => {
     diagnose();
@@ -410,8 +474,8 @@
   };
   function notice() {
     const messages = [];
-    if (file) messages.push("離線預覽 · 請按兩下 Start-Console.cmd 開啟本機控制台。");
-    else if (api === "offline") messages.push("本機連線中斷，無法確認收音狀態。請確認 Start-Console.cmd 已啟動。");
+    if (file) messages.push("離線預覽 · 請從桌面或開始功能表開啟 PrivateTranslator。");
+    else if (api === "offline") messages.push("本機連線中斷，無法確認收音狀態。請確認 PrivateTranslator 正在執行。");
     if (available()) {
       if (ws !== "online") messages.push("字幕串流" + connectionName[ws] + "，中斷期間的字幕不會補傳。");
       if (live.backlog_warning) messages.push("待處理片段堆積 " + live.queue_size + " / " + live.queue_maxsize);
@@ -477,6 +541,8 @@
       }
       engineSel.disabled = file || !online || running || warming || !!pending || otherBusy;
     }
+    syncModelLabels();
+    renderEnvHealthBar();
     syncTranslateAvailability();
     syncFileAvailability();
     notice();
@@ -592,8 +658,7 @@
     $("trSubmit").disabled = file || !available() || blocked || trBusy;
     const info = currentTrProviderInfo();
     const activeCtx = _getActiveTrContext();
-    const tag = info.kind === "openai_compat" ? "（遠端）" : "";
-    $("trModelHint").textContent = (info.mode === "quality" ? "精翻引擎：" : "快速引擎：") + info.name + tag;
+    $("trModelHint").textContent = "目前模型：" + info.name;
     $("trCtxInfo").textContent = "上文紀錄：" + activeCtx.length + " 句" + (info.kind === "openai_compat" ? "（遠端隔離）" : "");
   }
   $("trMode").onchange = syncTranslateAvailability;
@@ -1626,11 +1691,28 @@
     });
   }
   if ($("provLiveSelect")) $("provLiveSelect").addEventListener("change", _updateProvPrivacyWarn);
-  if ($("provQualitySelect")) $("provQualitySelect").addEventListener("change", _updateProvPrivacyWarn);
+  if ($("provQualitySelect")) {
+    $("provQualitySelect").addEventListener("change", () => {
+      _updateProvPrivacyWarn();
+      const adv = $("provAdvanced");
+      const cur = provState.profiles.find(x => x.id === provEditingId);
+      const hasUnsaved = !!(
+        cur && (
+          cur._pending_api_key ||
+          cur._clear_key ||
+          _normUrlForCompare($("provUrl")?.value) !== cur._orig_base_url ||
+          $("provKind")?.value !== cur._orig_kind
+        )
+      );
+      if (adv && !adv.open && !hasUnsaved) {
+        _renderProviderForm($("provQualitySelect").value);
+      }
+    });
+  }
 
   if ($("openProviders")) {
     $("openProviders").onclick = async () => {
-      if (file) return toast("離線預覽無法讀寫引擎設定");
+      if (file) return toast("離線預覽無法讀寫模型設定");
       try {
         const data = await kernel.getProviders();
         provState = {
@@ -1643,10 +1725,17 @@
           }))
         };
         _renderProviderSelects();
-        _renderProviderForm(provState.quality_profile || provState.profiles[0]?.id);
+        const qualId = provState.quality_profile || provState.profiles[0]?.id;
+        _renderProviderForm(qualId);
+        renderEnvHealthBar();
+        const adv = $("provAdvanced");
+        if (adv) {
+          const qp = provState.profiles.find(x => x.id === qualId);
+          adv.open = !!(qp && qp.kind === "openai_compat" && !qp.base_url);
+        }
         $("providerDialog").showModal();
       } catch (err) {
-        toast("讀取引擎設定失敗：" + err.message);
+        toast("讀取模型設定失敗：" + err.message);
       }
     };
   }

@@ -14,3 +14,4 @@ secrets.local.json*
 .pytest_cache/
 *.log
 .DS_Store
+PrivateTranslator.exe

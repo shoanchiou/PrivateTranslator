@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -272,6 +273,9 @@ def create_app() -> FastAPI:
         jobs: JobManager = app.state.jobs
         await translator.refresh_ps_if_stale(10.0)
         cb = getattr(app.state, "overlay_callbacks", None)
+        asr_status = asr.get_status()
+        tr_status = translator.get_status()
+        vad_path = str(app.state.config.get("vad_live", {}).get("model_path", ""))
         return {
             "status": "ok",
             "app_id": "PrivateTranslator",
@@ -282,8 +286,14 @@ def create_app() -> FastAPI:
                 "available": cb is not None,
                 "visible": bool(cb["is_visible"]()) if cb is not None else False,
             },
-            "asr": asr.get_status(),
-            "translator": translator.get_status(),
+            "env": {
+                "ollama_ok": tr_status.get("ollama_reachable") is True,
+                "sensevoice_ok": bool(asr_status.get("sensevoice_ready")),
+                "whisper_ok": bool(asr_status.get("whisper_ready")),
+                "vad_ok": bool(vad_path and os.path.isfile(vad_path)),
+            },
+            "asr": asr_status,
+            "translator": tr_status,
             "live": live.get_status(),
             "job": jobs.get_active_summary(),
         }
@@ -450,7 +460,7 @@ def create_app() -> FastAPI:
             prof = translator.get_profile_for_mode(mode if mode in ("live", "quality") else "quality")
             allowed = ("ja", "ja-jp", "jp", "auto", "en", "ko", "zh") if prof.prompt_style == "general" else ("ja", "ja-jp", "jp")
             if sl not in allowed:
-                hint = "若要翻譯非日語，請先於「雲端／模型」切換提示詞風格為「通用多語」" if prof.prompt_style != "general" else "不支援的來源語言"
+                hint = "若要翻譯非日語，請先於「模型設定 → 進階設定」切換提示詞風格為「通用多語」" if prof.prompt_style != "general" else "不支援的來源語言"
                 raise HTTPException(status_code=400, detail=hint)
             eff_source_lang = sl
 

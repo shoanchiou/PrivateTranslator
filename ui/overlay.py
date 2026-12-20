@@ -15,8 +15,8 @@ import threading
 
 import httpx
 import websockets
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import load_config, update_config
+from ui.desktop_app import get_icon_path, open_console_app_window
 
 THEMES: dict[str, dict[str, str]] = {
     "yellow_white": {
@@ -367,6 +368,9 @@ class SubtitleOverlay(QWidget):
 
     def _build_window(self, ov: dict) -> None:
         self.setWindowTitle("PrivateTranslator")
+        ico_path = get_icon_path()
+        if ico_path.is_file():
+            self.setWindowIcon(QIcon(str(ico_path)))
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -420,9 +424,13 @@ class SubtitleOverlay(QWidget):
 
         bar.addStretch(1)
 
-        console_btn = _make_tool_btn("控制台", "開啟本機網頁控制台")
+        console_btn = _make_tool_btn("控制台", "開啟 PrivateTranslator 主視窗")
         console_btn.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl(self._base_url + "/control/"))
+            lambda: threading.Thread(
+                target=lambda: open_console_app_window(self._base_url + "/control/"),
+                daemon=True,
+                name="overlay-open-console",
+            ).start()
         )
         bar.addWidget(console_btn)
 

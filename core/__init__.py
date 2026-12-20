@@ -75,7 +75,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "profiles": [
             {
                 "id": "local_sakura",
-                "name": "本機 Sakura-1.5B（即時／快速）",
+                "name": "Sakura-1.5B",
                 "kind": "ollama",
                 "base_url": "http://127.0.0.1:11434",
                 "model": "sakura-1.5b:latest",
@@ -88,7 +88,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             },
             {
                 "id": "local_galtransl",
-                "name": "本機 GalTransl-4B（精翻）",
+                "name": "GalTransl-v4-4B",
                 "kind": "ollama",
                 "base_url": "http://127.0.0.1:11434",
                 "model": "hf.co/SakuraLLM/GalTransl-v4-4B-2601:Q5_K_S",
@@ -101,7 +101,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             },
             {
                 "id": "modal_remote",
-                "name": "Modal Serverless GPU（$30/月）",
+                "name": "Sakura-14B",
                 "kind": "openai_compat",
                 "base_url": "",
                 "model": "sakura-14b",
@@ -114,7 +114,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             },
             {
                 "id": "custom_remote",
-                "name": "自訂遠端 API（OpenAI-compatible）",
+                "name": "自訂遠端模型",
                 "kind": "openai_compat",
                 "base_url": "",
                 "model": "sakura-14b",
