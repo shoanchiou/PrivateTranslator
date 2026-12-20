@@ -158,7 +158,7 @@ class ApplicationController(QObject):
     show_overlay_requested = Signal()
     hide_overlay_requested = Signal()
     quit_requested = Signal()
-    tray_message_requested = Signal(str, str, int)
+    tray_message_requested = Signal(str, str, object)
 
     def __init__(
         self,
@@ -174,6 +174,7 @@ class ApplicationController(QObject):
         self._overlay_visible = bool(overlay.isVisible())
         self._quitting = False
         self._hint_shown = False
+        self._last_open_console_ts = 0.0
 
         self.show_overlay_requested.connect(self._on_show_overlay)
         self.hide_overlay_requested.connect(self._on_hide_overlay)
@@ -187,6 +188,7 @@ class ApplicationController(QObject):
         self._tray.setToolTip("PrivateTranslator")
 
         menu = QMenu()
+        self._tray_menu = menu  # retain Python reference; setContextMenu does not take ownership
         menu.aboutToShow.connect(self._sync_autostart_check)
 
         open_action = menu.addAction("開啟 PrivateTranslator 主視窗")
@@ -226,9 +228,19 @@ class ApplicationController(QObject):
             "is_visible": lambda: self._overlay_visible,
         }
 
-    def _show_tray_message(self, title: str, message: str, icon_kind: int) -> None:
+    def _show_tray_message(
+        self,
+        title: str,
+        message: str,
+        icon_kind: QSystemTrayIcon.MessageIcon = QSystemTrayIcon.MessageIcon.Information,
+    ) -> None:
         if self._tray.isVisible():
-            self._tray.showMessage(title, message, QSystemTrayIcon.MessageIcon(icon_kind), 4000)
+            icon = (
+                icon_kind
+                if isinstance(icon_kind, QSystemTrayIcon.MessageIcon)
+                else QSystemTrayIcon.MessageIcon.Information
+            )
+            self._tray.showMessage(title, message, icon, 4000)
 
     def _sync_autostart_check(self) -> None:
         try:
@@ -253,7 +265,7 @@ class ApplicationController(QObject):
             self._show_tray_message(
                 "PrivateTranslator",
                 msg,
-                int(QSystemTrayIcon.MessageIcon.Information),
+                QSystemTrayIcon.MessageIcon.Information,
             )
         except Exception as exc:
             logger.warning("Failed to toggle autostart: %r", exc)
@@ -261,7 +273,7 @@ class ApplicationController(QObject):
             self._show_tray_message(
                 "PrivateTranslator",
                 f"無法更新開機自動啟動設定：{exc}",
-                int(QSystemTrayIcon.MessageIcon.Warning),
+                QSystemTrayIcon.MessageIcon.Warning,
             )
 
     def _on_install_shortcuts(self) -> None:
@@ -271,19 +283,23 @@ class ApplicationController(QObject):
                 self.tray_message_requested.emit(
                     "PrivateTranslator",
                     "已建立桌面與開始功能表捷徑，右鍵可釘選到工作列。",
-                    int(QSystemTrayIcon.MessageIcon.Information),
+                    QSystemTrayIcon.MessageIcon.Information,
                 )
             except Exception as exc:
                 logger.warning("Shortcut creation failed: %r", exc)
                 self.tray_message_requested.emit(
                     "PrivateTranslator",
                     f"建立捷徑失敗：{exc}",
-                    int(QSystemTrayIcon.MessageIcon.Warning),
+                    QSystemTrayIcon.MessageIcon.Warning,
                 )
 
         threading.Thread(target=_worker, daemon=True, name="tray-shortcuts").start()
 
     def _open_console(self) -> None:
+        now = time.monotonic()
+        if now - self._last_open_console_ts < 1.5:
+            return
+        self._last_open_console_ts = now
         url = f"{self._base_url}/control/"
         threading.Thread(
             target=lambda: open_console_app_window(url),
