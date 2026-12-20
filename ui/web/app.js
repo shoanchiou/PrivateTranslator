@@ -133,7 +133,9 @@
           await targetDir.getDirectoryHandle(candidate, { create: false });
           occupied = true;
         } catch (err) {
-          if (!(err && (err.name === "NotFoundError" || err.name === "TypeMismatchError"))) {
+          if (err && err.name === "TypeMismatchError") {
+            occupied = true;
+          } else if (!(err && err.name === "NotFoundError")) {
             throw err;
           }
         }
@@ -1952,7 +1954,7 @@
       }
       if (queuedOk > 0) toast(queuedOk === 1 ? "已加入翻譯任務" : `已將 ${queuedOk} 個檔案加入背景排隊`);
       if (remaining.length > 0 && queuedOk < batch.length) {
-        errs.push(`尚有 ${remaining.length} 個檔案未提交，已保留在清單供重試`);
+        errs.push(`尚有 ${remaining.length} 個檔案未確認提交成功，已保留在清單供確認或重試`);
       }
       if (errs.length) showFileError(errs.join("　"));
     } finally {
@@ -2005,22 +2007,21 @@
         toast("此視窗不支援資料夾批次寫入，請逐一點擊下載按鈕。");
         return;
       }
-      let dirHandle;
-      try {
-        dirHandle = await window.showDirectoryPicker({ id: "pt-batch-dir", mode: "readwrite" });
-      } catch (err) {
-        if (err && err.name === "AbortError") return;
-        toast("無法開啟資料夾選擇器：" + (err.message || err));
-        return;
-      }
-      if (typeof dirHandle.entries !== "function" && typeof dirHandle.values !== "function") {
-        showFileError("無法列舉目的資料夾既有檔案，已取消批次寫入以保護原檔。");
-        return;
-      }
-
       fileSavingBatch = true;
       syncFileAvailability();
       try {
+        let dirHandle;
+        try {
+          dirHandle = await window.showDirectoryPicker({ id: "pt-batch-dir", mode: "readwrite" });
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+          toast("無法開啟資料夾選擇器：" + (err.message || err));
+          return;
+        }
+        if (typeof dirHandle.entries !== "function" && typeof dirHandle.values !== "function") {
+          showFileError("無法列舉目的資料夾既有檔案，已取消批次寫入以保護原檔。");
+          return;
+        }
         let targetDir = dirHandle;
         let displayFolder = dirHandle.name || "所選資料夾";
         if (typeof dirHandle.getDirectoryHandle === "function") {

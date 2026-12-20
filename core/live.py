@@ -480,10 +480,16 @@ class LivePipeline:
             logger.error("Tearing down live pipeline after fatal capture error: %s", msg)
             await self._stop_locked(preserve_error=msg)
 
-    async def start(self, expected_endpoint_sig: str | None = None) -> dict:
+    async def start(
+        self,
+        expected_endpoint_sig: str | None = None,
+        expected_stop_gen: int | None = None,
+    ) -> dict:
         # Capture generation BEFORE waiting on _control_lock so an earlier/concurrent stop cancels cleanly.
         req_gen = self._stop_gen
         async with self._control_lock:
+            if expected_stop_gen is not None and self._stop_gen != expected_stop_gen:
+                return {**self.get_status(), "cancelled": True}
             if self._stop_gen != req_gen:
                 return {**self.get_status(), "cancelled": True}
             if self._running:
@@ -884,6 +890,7 @@ class LivePipeline:
         return {
             "running": self._running,
             "starting": self._starting,
+            "stop_generation": self._stop_gen,
             "asr_engine": self._live_asr_engine,
             "nemotron_available": self.nemotron_available(),
             "device_name": self._device_name,

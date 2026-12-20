@@ -401,7 +401,12 @@ def create_app() -> FastAPI:
 
         cb = getattr(app.state, "overlay_callbacks", None)
         if cb is not None and "apply_prefs" in cb:
-            return cb["apply_prefs"](runtime_updates)
+            try:
+                if "click_through" in runtime_updates:
+                    return await asyncio.to_thread(cb["apply_prefs"], runtime_updates)
+                return cb["apply_prefs"](runtime_updates)
+            except TimeoutError as exc:
+                raise HTTPException(status_code=504, detail=str(exc)) from exc
 
         ov = load_config().get("overlay", {})
         return {
@@ -422,6 +427,8 @@ def create_app() -> FastAPI:
     async def live_start(request: Request):
         _ensure_not_shutting_down()
         expected_endpoint_sig: str | None = None
+        expected_stop_gen: int | None = None
+        expected_instance_id: str | None = None
         parsed = await _read_json_body(request, max_bytes=4096, allow_empty=True)
         if parsed is not None:
             if not isinstance(parsed, dict):
@@ -430,9 +437,25 @@ def create_app() -> FastAPI:
                 if not isinstance(parsed["expected_endpoint_sig"], str):
                     raise HTTPException(status_code=400, detail="expected_endpoint_sig 必須是字串")
                 expected_endpoint_sig = parsed["expected_endpoint_sig"]
+            if "expected_stop_gen" in parsed and parsed["expected_stop_gen"] is not None:
+                val = parsed["expected_stop_gen"]
+                if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                    raise HTTPException(status_code=400, detail="expected_stop_gen 必須是非負整數")
+                expected_stop_gen = val
+            if "expected_instance_id" in parsed and parsed["expected_instance_id"] is not None:
+                if not isinstance(parsed["expected_instance_id"], str):
+                    raise HTTPException(status_code=400, detail="expected_instance_id 必須是字串")
+                expected_instance_id = parsed["expected_instance_id"]
+        if expected_instance_id is not None:
+            current_inst = str(getattr(app.state, "instance_id", ""))
+            if current_inst and expected_instance_id != current_inst:
+                raise HTTPException(status_code=409, detail="後端服務已重新啟動，請重新確認目前模型後再開始收音")
         live: LivePipeline = app.state.live
         try:
-            return await live.start(expected_endpoint_sig=expected_endpoint_sig)
+            return await live.start(
+                expected_endpoint_sig=expected_endpoint_sig,
+                expected_stop_gen=expected_stop_gen,
+            )
         except (TranslatorBusyError, EndpointMismatchError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ModelSwitchError as exc:

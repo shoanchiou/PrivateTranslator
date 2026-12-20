@@ -173,7 +173,7 @@ class ApplicationController(QObject):
     quit_requested = Signal()
     set_click_through_requested = Signal(bool)
     apply_overlay_prefs_requested = Signal(dict)
-    apply_overlay_prefs_sync_requested = Signal(dict, object)
+    apply_overlay_prefs_sync_requested = Signal(object)
     tray_message_requested = Signal(str, str, object)
 
     def __init__(
@@ -254,17 +254,29 @@ class ApplicationController(QObject):
         self._tray.activated.connect(self._on_tray_activated)
         self._tray.show()
 
-        def _apply_prefs_cb(prefs: dict) -> dict:
+        def _apply_prefs_cb(prefs: dict, timeout_sec: float = 1.5) -> dict:
             from PySide6.QtCore import QThread
 
             if "click_through" in prefs:
                 if QThread.currentThread() == self._qt_app.thread():
                     self._on_apply_overlay_prefs(dict(prefs))
                     return dict(self._prefs_snapshot)
-                done_evt = threading.Event()
-                self.apply_overlay_prefs_sync_requested.emit(dict(prefs), done_evt)
-                done_evt.wait(timeout=1.5)
-                return dict(self._prefs_snapshot)
+                req = {
+                    "prefs": dict(prefs),
+                    "lock": threading.Lock(),
+                    "cancelled": False,
+                    "started": False,
+                    "result": None,
+                    "done": threading.Event(),
+                }
+                self.apply_overlay_prefs_sync_requested.emit(req)
+                if req["done"].wait(timeout=timeout_sec):
+                    return dict(req["result"] if isinstance(req["result"], dict) else self._prefs_snapshot)
+                with req["lock"]:
+                    if not req["started"]:
+                        req["cancelled"] = True
+                        raise TimeoutError("套用浮窗滑鼠穿透逾時，已取消操作")
+                raise TimeoutError("套用浮窗滑鼠穿透逾時，結果未確認，請重新同步狀態")
             merged = dict(self._prefs_snapshot)
             merged.update(prefs)
             self._prefs_snapshot = merged
@@ -398,12 +410,18 @@ class ApplicationController(QObject):
         if hasattr(self._overlay, "apply_prefs"):
             self._prefs_snapshot = self._overlay.apply_prefs(prefs, persist=False)
 
-    def _on_apply_overlay_prefs_sync(self, prefs: dict, done_evt: object) -> None:
+    def _on_apply_overlay_prefs_sync(self, req: object) -> None:
+        if not isinstance(req, dict):
+            return
+        with req["lock"]:
+            if req["cancelled"]:
+                return
+            req["started"] = True
         try:
-            self._on_apply_overlay_prefs(prefs)
+            self._on_apply_overlay_prefs(req["prefs"])
+            req["result"] = dict(self._prefs_snapshot)
         finally:
-            if hasattr(done_evt, "set"):
-                done_evt.set()
+            req["done"].set()
 
     def _on_visibility_changed(self, visible: bool) -> None:
         self._overlay_visible = bool(visible)

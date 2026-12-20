@@ -137,12 +137,7 @@ def _apply_win32_click_through(hwnd: int, enabled: bool) -> bool:
         set_long(hwnd_ptr, GWL_EXSTYLE, orig_style)
         user32.SetWindowPos(hwnd_ptr, None, 0, 0, 0, 0, SWP_FLAGS)
         ok_rb, rb_style = _read_win32_ex_style(get_long, hwnd_ptr, GWL_EXSTYLE)
-        if ok_rb:
-            _LAST_WIN32_CLICK_THROUGH_ACTUAL = bool(rb_style & WS_EX_TRANSPARENT)
-        elif ok_after:
-            _LAST_WIN32_CLICK_THROUGH_ACTUAL = bool(actual_style & WS_EX_TRANSPARENT)
-        else:
-            _LAST_WIN32_CLICK_THROUGH_ACTUAL = None
+        _LAST_WIN32_CLICK_THROUGH_ACTUAL = bool(rb_style & WS_EX_TRANSPARENT) if ok_rb else None
         return False
     except Exception:
         return False
@@ -569,6 +564,8 @@ class SubtitleOverlay(QWidget):
         self._live_endpoint_sig = ""
         self._live_provider_kind = ""
         self._live_provider_name = ""
+        self._stop_gen: int | None = None
+        self._server_instance_id = ""
         self._last_status_style: tuple[str, str] | None = None
 
         self._hide_timer = QTimer(self)
@@ -949,17 +946,20 @@ class SubtitleOverlay(QWidget):
             cleared = _apply_win32_click_through(int(self.winId()), False)
         except Exception:
             cleared = False
+        actual = _LAST_WIN32_CLICK_THROUGH_ACTUAL
         if cleared:
             self._click_through = False
-        elif _LAST_WIN32_CLICK_THROUGH_ACTUAL is not None:
-            self._click_through = bool(_LAST_WIN32_CLICK_THROUGH_ACTUAL)
+            msg = reason
+        elif actual is not None:
+            self._click_through = bool(actual)
+            msg = reason if not self._click_through else "無法確認解除 Windows 滑鼠穿透；請從右下角系統匣取消勾選「鎖定字幕（滑鼠穿透）」"
         else:
-            self._click_through = False
+            msg = "無法確認 Windows 滑鼠穿透狀態；若滑鼠仍穿透，請從右下角系統匣取消勾選「鎖定字幕（滑鼠穿透）」"
         self._sync_click_through_ui()
         if self._click_through != was_locked:
             self.click_through_changed.emit(self._click_through)
             self.prefs_changed.emit(self.get_prefs())
-        self.click_through_failed.emit(reason)
+        self.click_through_failed.emit(msg)
 
     def set_click_through(self, enabled: bool) -> bool:
         global _LAST_WIN32_CLICK_THROUGH_ACTUAL
@@ -974,11 +974,14 @@ class SubtitleOverlay(QWidget):
             actual = _LAST_WIN32_CLICK_THROUGH_ACTUAL
             if actual is not None:
                 self._click_through = bool(actual)
+                err_msg = "無法切換滑鼠穿透鎖定（Windows 視窗旗標套用失敗）"
+            else:
+                err_msg = "無法確認 Windows 滑鼠穿透狀態；若滑鼠仍穿透，請從右下角系統匣切換解鎖"
             self._sync_click_through_ui()
             if self._click_through != prev_locked:
                 self.click_through_changed.emit(self._click_through)
                 self.prefs_changed.emit(self.get_prefs())
-            self.click_through_failed.emit("無法切換滑鼠穿透鎖定（Windows 視窗旗標套用失敗）")
+            self.click_through_failed.emit(err_msg)
             return self._click_through
 
         self._click_through = target
@@ -1193,6 +1196,8 @@ class SubtitleOverlay(QWidget):
         starting = bool(st.get("starting"))
         self._running = running
         self._starting = starting
+        if isinstance(st.get("stop_generation"), int) and not isinstance(st.get("stop_generation"), bool):
+            self._stop_gen = int(st["stop_generation"])
         self._level_bar.set_level(float(st.get("level", 0.0)))
 
         if running and not was_running:
@@ -1298,6 +1303,12 @@ class SubtitleOverlay(QWidget):
             self._toggle_btn.setText("▶ 開始")
 
     def _on_health(self, data: dict) -> None:
+        if isinstance(data, dict):
+            if data.get("instance_id"):
+                self._server_instance_id = str(data["instance_id"])
+            live_snap = data.get("live")
+            if isinstance(live_snap, dict) and isinstance(live_snap.get("stop_generation"), int) and not isinstance(live_snap.get("stop_generation"), bool):
+                self._stop_gen = int(live_snap["stop_generation"])
         tr = data.get("translator") if isinstance(data, dict) else None
         if not isinstance(tr, dict):
             return
@@ -1316,7 +1327,9 @@ class SubtitleOverlay(QWidget):
             return
         is_stopping = bool(self._running or self._starting or self._pending_action == "start")
         sig = self._live_endpoint_sig
-        if not is_stopping and not sig:
+        stop_gen = self._stop_gen
+        inst_id = self._server_instance_id
+        if not is_stopping and (not sig or stop_gen is None):
             self._health_refresh_evt.set()
             self.action_error.emit("正在同步模型端點狀態，請稍候再按開始")
             return
@@ -1332,6 +1345,9 @@ class SubtitleOverlay(QWidget):
             self._toggle_btn.setEnabled(True)
             self._status_lbl.setText("預熱中…")
         target = "/v1/live/stop" if is_stopping else "/v1/live/start"
+        start_payload = {"expected_endpoint_sig": sig, "expected_stop_gen": stop_gen}
+        if inst_id:
+            start_payload["expected_instance_id"] = inst_id
 
         def _worker() -> None:
             try:
@@ -1340,7 +1356,7 @@ class SubtitleOverlay(QWidget):
                     if is_stopping:
                         resp = client.post(self._base_url + target)
                     else:
-                        resp = client.post(self._base_url + target, json={"expected_endpoint_sig": sig})
+                        resp = client.post(self._base_url + target, json=start_payload)
                     if gen != self._action_gen:
                         return
                     if resp.status_code >= 400:
