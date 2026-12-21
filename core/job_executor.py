@@ -104,13 +104,8 @@ class JobExecutor:
             # --- Stage 3: Atomic Export ---
             if self.store:
                 self.store.output_path(job.id).mkdir(exist_ok=True)
-            await export_document(job, doc, cue_line_no)
+            await export_document(job, doc, cue_line_no, self.store)
             committed = True
-            job.transition(
-                "completed_with_errors"
-                if (job.failed_cues > 0 or job.truncated_cues > 0)
-                else "completed"
-            )
             logger.info(
                 "Job %s %s (%d cues, %d failed, %d truncated)",
                 job.id,
@@ -139,7 +134,9 @@ class JobExecutor:
                 safe_unlink(input_path)
                 if not committed:
                     safe_rmdir_if_empty(job_dir)
-            job.finished_at = time.monotonic()
+            job._publishing = False
+            if not committed:
+                job.finished_at = time.monotonic()
 
     async def _translate(self, job, doc):
         cue_line_no = {cid: i for i, (_, cid) in enumerate(doc.txt_lines or [], 1) if cid is not None}

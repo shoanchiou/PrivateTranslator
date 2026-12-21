@@ -151,11 +151,11 @@ class JobManager:
     def get_active_summary(self) -> dict[str, Any] | None:
         if self._active_job_id is not None:
             rec = self._jobs.get(self._active_job_id)
-            if rec is not None and rec.status not in TERMINAL_STATUSES:
+            if rec is not None and rec.status not in TERMINAL_STATUSES and not rec._publishing:
                 return rec.to_summary()
         for jid in self._uploading_ids:
             rec = self._jobs.get(jid)
-            if rec is not None and rec.status not in TERMINAL_STATUSES:
+            if rec is not None and rec.status not in TERMINAL_STATUSES and not rec._publishing:
                 return rec.to_summary()
         for rec, _path in self._queue:
             if rec.status not in TERMINAL_STATUSES:
@@ -166,7 +166,7 @@ class JobManager:
         active_count = 0
         if self._active_job_id is not None:
             rec = self._jobs.get(self._active_job_id)
-            if rec is not None and rec.status not in TERMINAL_STATUSES:
+            if rec is not None and rec.status not in TERMINAL_STATUSES and not rec._publishing:
                 active_count = 1
         return {
             "active_count": active_count,
@@ -272,13 +272,13 @@ class JobManager:
                 cancelled_ids.append(q_rec.id)
         for jid in list(self._uploading_ids):
             rec = self._jobs.get(jid)
-            if rec is not None and rec.status not in TERMINAL_STATUSES:
+            if rec is not None and rec.status not in TERMINAL_STATUSES and not rec._publishing:
                 self._signal_cancel(rec)
                 rec.transition("cancelling")
                 cancelled_ids.append(jid)
         if self._active_job_id is not None:
             rec = self._jobs.get(self._active_job_id)
-            if rec is not None and rec.status not in TERMINAL_STATUSES:
+            if rec is not None and rec.status not in TERMINAL_STATUSES and not rec._publishing:
                 self._signal_cancel(rec)
                 rec.transition("cancelling")
                 if rec.id not in cancelled_ids:
@@ -286,9 +286,24 @@ class JobManager:
         self._maybe_release_session()
         return {"cancelled_ids": cancelled_ids, "jobs": self.list_jobs(), **self.get_queue_stats()}
 
+    async def download(self, jid, key, version=None):
+        job = self._jobs.get(jid)
+        if not job or job.delete_pending:
+            return None
+        if self.store and job.published_version:
+            files = job.outputs
+            if version is not None and version != job.published_version:
+                files = await self.store.call(self.store.outputs, jid, version)
+            return await asyncio.to_thread(self.store.check_file, jid, version or job.published_version, key, files)
+        return self.get_download_file(jid, key)
+
     def get_download_file(self, job_id: str, key: str) -> tuple[Path, str] | None:
         rec = self._jobs.get(job_id)
-        if rec is None or rec.status not in ("completed", "completed_with_errors"):
+        if rec is None or rec.delete_pending:
+            return None
+        if self.store and rec.published_version:
+            return self.store.check_file(rec.id, rec.published_version, key, rec.outputs)
+        if rec.status not in ("completed", "completed_with_errors"):
             return None
         entry = rec._file_map.get(key)
         if entry is None:
@@ -331,8 +346,14 @@ class JobManager:
                     job.transition("pausing")
                 elif job.status not in {"paused", "pausing"}:
                     raise JobError("INVALID_JOB_STATE")
-            elif action == "resume":
-                if (not self.store or job.archived or job.status not in ("paused", "interrupted", "failed")
+            elif action in ("resume", "retry-failed"):
+                retry = action == "retry-failed"
+                if not self.store or job.archived:
+                    raise JobError("INVALID_JOB_STATE")
+                if retry:
+                    if job.status != "completed_with_errors":
+                        raise JobError("NO_FAILED_CUES")
+                elif (job.status not in ("paused", "interrupted", "failed")
                         or (job.status != "paused" and not job.recoverable)):
                     raise JobError("INVALID_JOB_STATE")
                 self._require_capacity()
@@ -362,7 +383,11 @@ class JobManager:
                     job._cancel_event.clear()
                     job.transition("queued")
                     job.stage = "queued"
-                    await self._save(job)
+                    if retry:
+                        job.run_kind = "retry_failed"
+                        await self.store.call(self.store.start_retry, job.to_store_dict())
+                    else:
+                        await self._save(job)
                     self._enqueue(job, path)
                 except BaseException:
                     self._jobs[jid] = JobRecord.from_store_dict(previous, self.output_root)
@@ -661,7 +686,8 @@ class JobManager:
         try:
             await self._save(job)
             await self._executor.execute(job, input_path)
-            await self._save(job, job.status in ("completed", "completed_with_errors"))
+            if job.status not in ("completed", "completed_with_errors"):
+                await self._save(job)
         except Exception as exc:
             job.transition("failed")
             job.error_code = "STORAGE_WRITE_FAILED"

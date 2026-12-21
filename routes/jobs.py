@@ -143,9 +143,9 @@ async def jobs_open_folder(request: Request, job_id: str):
 
 
 @router.get("/v1/jobs/{job_id}/download/{key}")
-async def jobs_download(request: Request, job_id: str, key: str):
+async def jobs_download(request: Request, job_id: str, key: str, version: int | None = Query(None, ge=1)):
     jobs: JobManager = request.app.state.jobs
-    found = jobs.get_download_file(job_id, key)
+    found = await jobs.download(job_id, key, version)
     if found is None:
         raise HTTPException(status_code=404, detail="找不到指定的輸出檔案")
     file_path, download_name = found

@@ -251,6 +251,34 @@ class JobStore:
                                (jid, limit, offset))
         return [json.loads(row[0]) for row in rows]
 
+    def start_retry(self, data):
+        jid = data["id"]
+        with self.transaction() as db:
+            db.execute("DELETE FROM retry_targets WHERE job_id=?", (jid,))
+            targets = db.execute("""
+                INSERT INTO retry_targets
+                SELECT job_id,cue_id,sub_index FROM cue_results JOIN checkpoint_events
+                USING(job_id,seq,cue_id,sub_index)
+                WHERE job_id=? AND json_extract(CAST(data AS TEXT),'$.outcome') IN ('failed','truncated')
+            """, (jid,))
+            if not targets.rowcount:
+                raise JobError("NO_FAILED_CUES")
+            self.upsert(db, data)
+
+    def outputs(self, jid, version):
+        row = self.db.execute("SELECT files FROM job_outputs WHERE job_id=? AND version=?", (jid, version)).fetchone()
+        return json.loads(row[0]) if row else []
+
+    def check_file(self, jid, version, key, files):
+        for output in files:
+            if output["key"] != key or output["version"] != version:
+                continue
+            path = self.output_path(jid, version, output["filename"])
+            if (path.is_file() and path.stat().st_size == output["bytes"]
+                    and file_hash(path) == output["sha256"]):
+                return path, output["filename"]
+        return None
+
     def verify_input(self, job: JobRecord):
         path = self.input_path(job)
         if not path.is_file() or not job.input_sha256 or file_hash(path) != job.input_sha256:

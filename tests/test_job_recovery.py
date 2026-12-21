@@ -182,6 +182,49 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c.kwargs["src"] for c in self.tr.translate_line.await_args_list], ["a", "a", "b"])
         self.assertEqual(list(self.tr.translate_line.await_args_list[1].kwargs["history"]), [])
 
+    async def test_retry_only_failed_subline_keeps_old_download(self):
+        def fail(src, **kwargs):
+            if src == "b":
+                return LineTranslation(src, "", "", False, False, error="Bearer private")
+            return translated(src)
+        self.tr.translate_line.side_effect = fail
+        job = await self.upload(b"1\n00:00:01,000 --> 00:00:02,000\na\nb\nc\n", filename="a.srt")
+        await self.wait()
+        self.assertEqual((job.status, job.published_version), ("completed_with_errors", 1))
+        old_url = job.outputs[0]["url"]
+        old = (await self.client.get(old_url)).content
+        self.assertIn(b"\nb", old)
+        self.assertNotIn("private", str(job.to_store_dict()))
+        self.tr.translate_line.side_effect = translated
+        self.tr.translate_line.reset_mock()
+        await self.manager.change(job.id, "retry-failed")
+        await self.wait()
+        self.tr.translate_line.assert_awaited_once()
+        self.assertEqual(self.tr.translate_line.await_args.kwargs["src"], "b")
+        self.assertEqual((job.status, job.published_version, job.failed_cues), ("completed", 2, 0))
+        self.assertEqual((await self.client.get(old_url)).content, old)
+        self.assertIn(b"TW-b", (await self.client.get(job.outputs[0]["url"])).content)
+        path, _ = await self.manager.download(job.id, "srt_zh")
+        path.write_bytes(b"x" * path.stat().st_size)
+        self.assertIsNone(await self.manager.download(job.id, "srt_zh"))
+
+    async def test_failed_republish_keeps_prior_version_and_resume_only_exports(self):
+        self.tr.translate_line.side_effect = [LineTranslation("a", "", "", False, False, "fail")]
+        job = await self.upload(b"a")
+        await self.wait()
+        self.tr.translate_line.side_effect = translated
+        with patch("core.job_exports.durable_write", side_effect=PermissionError):
+            await self.manager.change(job.id, "retry-failed")
+            await self.wait()
+        self.assertEqual((job.status, job.published_version), ("failed", 1))
+        self.assertIsNotNone(await self.manager.download(job.id, "txt_zh"))
+        await self.manager.shutdown()
+        await self.start()
+        await self.manager.change(job.id, "resume")
+        await self.wait()
+        self.assertEqual(self.tr.translate_line.await_count, 2)
+        self.assertEqual(self.manager._jobs[job.id].published_version, 2)
+
     async def test_shutdown_waits_for_upload_failure_cleanup(self):
         entered, release = asyncio.Event(), asyncio.Event()
         save = self.manager._save

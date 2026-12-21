@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import time
+import uuid
 import logging
 import os
 from pathlib import Path
 from typing import Any
 
+from core.job_files import digest, durable_write, safe_path
 from core.job_models import PREVIEW_LIMIT, JobRecord
 from core.media import MediaCancelledError
 from core.subtitles import SubtitleDocument, render_document
@@ -67,9 +71,17 @@ def commit_tmp_files(pairs: list[tuple[Path, Path]]) -> None:
         raise
 
 
-async def export_document(job: JobRecord, doc: SubtitleDocument, cue_line_no: dict[int, int]) -> None:
+async def export_document(job: JobRecord, doc: SubtitleDocument, cue_line_no: dict[int, int], store=None) -> None:
     job_dir = Path(job.output_dir)
     tmp_paths: list[Path] = []
+    if store:
+        version = (job.published_version or 0) + 1
+        while store.output_path(job.id, version).exists():
+            version += 1
+        final_dir = store.output_path(job.id, version)
+        job_dir = store.output_path(job.id, None, "exports", f".{uuid.uuid4().hex}.tmp")
+        job_dir.mkdir(parents=True)
+
     try:
         job.stage = "export"
         specs = build_export_specs(doc, job.safe_stem)
@@ -78,13 +90,13 @@ async def export_document(job: JobRecord, doc: SubtitleDocument, cue_line_no: di
         file_map: dict[str, tuple[Path, str]] = {}
 
         for i, (key, label, dl_name, out_fmt, out_mode) in enumerate(specs, start=1):
-            if job._cancel_event.is_set():
+            if job._cancel_event.is_set() or job._pause_event.is_set() or job._shutdown_event.is_set():
                 raise MediaCancelledError("任務已取消")
             rendered = await asyncio.to_thread(render_document, doc, out_fmt, out_mode)
-            tmp_path = job_dir / f".{key}.tmp"
-            final_path = job_dir / dl_name
+            tmp_path = safe_path(job_dir, dl_name if store else f".{key}.tmp")
+            final_path = (final_dir if store else job_dir) / dl_name
             tmp_paths.append(tmp_path)
-            await asyncio.to_thread(write_bytes, tmp_path, rendered)
+            await asyncio.to_thread(durable_write if store else write_bytes, tmp_path, rendered)
             commit_pairs.append((tmp_path, final_path))
             file_map[key] = (final_path, dl_name)
             outputs_meta.append(
@@ -98,19 +110,27 @@ async def export_document(job: JobRecord, doc: SubtitleDocument, cue_line_no: di
                     "url": f"/v1/jobs/{job.id}/download/{key}",
                 }
             )
+            if store:
+                outputs_meta[-1].update(sha256=digest(rendered), version=version)
+                outputs_meta[-1]["url"] += f"?version={version}"
             job.progress = i / max(1, len(specs))
 
-        if job._cancel_event.is_set():
+        if job._cancel_event.is_set() or job._pause_event.is_set() or job._shutdown_event.is_set():
             raise MediaCancelledError("任務已取消")
 
-        await asyncio.to_thread(commit_tmp_files, commit_pairs)
+        if store:
+            job._publishing = True
+            store.output_path(job.id, version)
+            await asyncio.to_thread(os.rename, job_dir, final_dir)
+        else:
+            await asyncio.to_thread(commit_tmp_files, commit_pairs)
     except BaseException:
         for path in tmp_paths:
             safe_unlink(path)
+        if store:
+            safe_rmdir_if_empty(job_dir)
         raise
 
-    job._file_map = file_map
-    job.outputs = outputs_meta
     all_items = [
         {
             "id": c.id,
@@ -124,6 +144,19 @@ async def export_document(job: JobRecord, doc: SubtitleDocument, cue_line_no: di
         }
         for c in doc.cues
     ]
-    job._items = all_items
-    job.preview = all_items[:PREVIEW_LIMIT]
-    job.progress = 1.0
+    # Publish the database pointer, items and terminal state together. While the
+    # transaction is pending all downloads and API projections still use the old version.
+    draft = copy.copy(job)
+    draft._file_map = file_map
+    draft.outputs = outputs_meta
+    draft._items = all_items
+    draft.preview = all_items[:PREVIEW_LIMIT]
+    draft.progress = 1.0
+    draft.finished_at = time.monotonic()
+    draft.transition("completed_with_errors" if job.failed_cues or job.truncated_cues else "completed")
+    if store:
+        draft.published_version = version
+        draft.recoverable = False
+        draft.result_revision += 1
+        await store.save(draft, publish=True)
+    job.__dict__.update(vars(draft))
