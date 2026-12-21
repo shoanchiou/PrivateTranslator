@@ -4,14 +4,14 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 PREVIEW_LIMIT = 20
 ERROR_LOG_LIMIT = 20
 
-ACTIVE_STATUSES = frozenset({"uploading", "queued", "running", "cancelling"})
+ACTIVE_STATUSES = frozenset({"uploading", "queued", "running", "pausing", "cancelling"})
 TERMINAL_STATUSES = frozenset({"completed", "completed_with_errors", "cancelled", "failed"})
 
 
@@ -25,6 +25,17 @@ class InsufficientStorageError(RuntimeError):
 
 class ServiceShuttingDownError(RuntimeError):
     """Raised when a new job is rejected because the service is shutting down (HTTP 503)."""
+
+
+class JobError(RuntimeError):
+    def __init__(self, code: str, detail: str = "", status: int = 409):
+        super().__init__(detail or code)
+        self.code = code
+        self.status = status
+
+
+def now_ms() -> int:
+    return time.time_ns() // 1_000_000
 
 
 @dataclass
@@ -64,17 +75,60 @@ class JobRecord:
     preview: list[dict[str, Any]] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
+    error_code: str | None = None
+    revision: int = 1
+    run_epoch: int = 0
+    run_kind: str = "initial"
+    request_sha256: str | None = None
+    input_sha256: str | None = None
+    document_sha256: str | None = None
+    contract_sha256: str | None = None
+    policy: dict[str, Any] = field(default_factory=dict)
+    checkpoint_seq: int = 0
+    last_cue_id: int | None = None
+    checkpoint_ms: int | None = None
+    result_revision: int = 0
+    published_version: int | None = None
+    created_at_ms: int = field(default_factory=now_ms)
+    updated_at_ms: int = field(default_factory=now_ms)
+    saved_elapsed_ms: float = 0
+    archived: bool = False
+    delete_pending: bool = False
+    recoverable: bool = False
+    _pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _shutdown_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _publishing: bool = False
     _items: list[dict[str, Any]] = field(default_factory=list, repr=False)
     _file_map: dict[str, tuple[Path, str]] = field(default_factory=dict, repr=False)
     _cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _cancel_async_event: asyncio.Event | None = field(default=None, repr=False)
     _loop: asyncio.AbstractEventLoop | None = field(default=None, repr=False)
 
-    def to_summary(self) -> dict[str, Any]:
-        elapsed_ms = 0.0
+    def transition(self, status: str) -> None:
+        if status != self.status:
+            self.status = status
+            self.revision += 1
+            self.updated_at_ms = now_ms()
+
+    def elapsed_ms(self) -> float:
+        elapsed_ms = self.saved_elapsed_ms
         if self.started_at is not None:
             end = self.finished_at if self.finished_at is not None else time.monotonic()
-            elapsed_ms = round((end - self.started_at) * 1000.0, 1)
+            elapsed_ms += (end - self.started_at) * 1000.0
+        return round(elapsed_ms, 1)
+
+    def to_store_dict(self) -> dict[str, Any]:
+        runtime = {"output_dir", "created_at", "started_at", "finished_at"}
+        data = {f.name: getattr(self, f.name) for f in fields(self)
+                if not f.name.startswith("_") and f.name not in runtime}
+        data["saved_elapsed_ms"] = self.elapsed_ms()
+        return data
+
+    @classmethod
+    def from_store_dict(cls, data: dict[str, Any], root: Path) -> JobRecord:
+        return cls(**data, output_dir=str(root / data["id"]), created_at=data["created_at_ms"] / 1000)
+
+    def to_summary(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "filename": self.filename,
@@ -99,7 +153,7 @@ class JobRecord:
             "failed_line_numbers": list(self.failed_line_numbers),
             "truncated_cues": self.truncated_cues,
             "client_request_id": self.client_request_id,
-            "elapsed_ms": elapsed_ms,
+            "elapsed_ms": self.elapsed_ms(),
             "error": self.error,
             "output_dir": self.output_dir,
             "outputs": self.outputs,
