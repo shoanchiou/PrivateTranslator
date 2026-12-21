@@ -4,6 +4,7 @@ import copy
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -13,6 +14,7 @@ from core import DEFAULT_CONFIG, config
 from core.job_models import JobError
 from core.jobs import JobManager
 from core.providers import default_profiles
+from core.subtitles import Cue
 from core.translator import LineTranslation
 
 
@@ -247,3 +249,49 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(shutdown, timeout=5)
         await self.start()
         self.assertEqual(self.manager.list_jobs()[0]["status"], "failed")
+
+    async def test_media_replay_checks_pcm_including_empty_results_then_reuses_document(self):
+        calls = []
+        pcm = [b"one", b"two", b"three"]
+
+        def decode(*args):
+            replay = args[-1]
+            cues = []
+            for i, samples in enumerate(pcm):
+                seg = SimpleNamespace(start_ms=i * 100, end_ms=i * 100 + 100,
+                                      pcm_16k=memoryview(samples))
+
+                def recognize():
+                    calls.append(i)
+                    if len(calls) == 2:
+                        replay.job._pause_event.set()
+                    return str(i) if i else ""
+
+                text = replay(seg, recognize)
+                if text:
+                    cues.append(Cue(len(cues) + 1, seg.start_ms, seg.end_ms, text))
+            return cues, 300
+
+        with patch("core.job_executor.extract_and_transcribe_media", side_effect=decode) as decoder:
+            job = await self.upload(b"fake", "sample.mp3")
+            await self.wait()
+            self.assertEqual((job.status, calls), ("paused", [0, 1]))
+            pcm[0] = b"altered"
+            await self.manager.change(job.id, "resume")
+            await self.wait()
+            self.assertEqual(job.error_code, "ASR_SEGMENT_MISMATCH")
+            self.assertEqual(calls, [0, 1])
+            pcm[0] = b"one"
+            self.tr.prepare_mode.side_effect = RuntimeError("stopped after ASR")
+            await self.manager.change(job.id, "resume")
+            await self.wait()
+            self.assertIsNotNone(job.document_sha256)
+            self.assertEqual(calls, [0, 1, 2])
+            await self.manager.shutdown()
+            await self.start()
+            self.cfg["vad"]["threshold"] = 0.8
+            self.tr.prepare_mode.side_effect = None
+            await self.manager.change(job.id, "resume")
+            await self.wait()
+            self.assertEqual(decoder.call_count, 3)
+            self.assertEqual([c.kwargs["src"] for c in self.tr.translate_line.await_args_list], ["1", "2"])

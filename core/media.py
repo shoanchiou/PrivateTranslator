@@ -74,6 +74,7 @@ def extract_and_transcribe_media(
     language: str = "ja",
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[int, int | None, int], None] | None = None,
+    segment_handler: Callable[[AudioSegment, Callable[[], str]], str] | None = None,
 ) -> tuple[list[Cue], int | None]:
     """Decode local media streamingly into 16 kHz mono PCM, segment via isolated SileroVAD, and transcribe immediately."""
     media_path = Path(path)
@@ -101,7 +102,10 @@ def extract_and_transcribe_media(
     def _emit_segment(seg: AudioSegment) -> None:
         nonlocal processed_ms
         _check_cancel(cancel_event)
-        text = asr.transcribe_pcm(seg.pcm_16k, language=language, beam_size=beam_size).strip()
+        def recognize():
+            return asr.transcribe_pcm(seg.pcm_16k, language=language, beam_size=beam_size).strip()
+
+        text = segment_handler(seg, recognize) if segment_handler else recognize()
         if text:
             cues.append(
                 Cue(

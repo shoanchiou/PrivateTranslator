@@ -11,6 +11,7 @@ from pathlib import Path
 from core import job_checkpoints, load_glossary
 from core.job_contract import load_document, make_event, seal_document
 from core.job_files import digest
+from core.job_media import SegmentReplay
 from core.asr import ASREngine
 from core.job_exports import export_document, safe_rmdir_if_empty, safe_unlink
 from core.job_models import ERROR_LOG_LIMIT, JobError, JobRecord
@@ -57,7 +58,9 @@ class JobExecutor:
                 job.progress = 0.0
                 language = str(self.cfg.get("asr", {}).get("language", "ja"))
 
-                def _on_media_progress(proc_ms: int, dur_ms: int | None, cue_count: int) -> None:
+                replay = SegmentReplay(self.store, job) if self.store else None
+
+                def _apply_progress(proc_ms: int, dur_ms: int | None, cue_count: int) -> None:
                     job.processed_ms = proc_ms
                     job.duration_ms = dur_ms
                     job.current_item = cue_count
@@ -71,9 +74,13 @@ class JobExecutor:
                     self.asr,
                     job.asr_mode,
                     language,
-                    job._cancel_event,
-                    _on_media_progress,
+                    replay or job._cancel_event,
+                    lambda *args: loop.call_soon_threadsafe(_apply_progress, *args),
+                    replay,
                 )
+                if replay:
+                    await self.store.call(replay.finish)
+                    await asyncio.to_thread(self.store.verify_input, job)
                 job.duration_ms = dur_ms
                 if not cues:
                     raise RuntimeError("音軌中未偵測到可辨識的語音內容")
