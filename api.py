@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from core import load_config, load_glossary, save_glossary, update_config
+from core import ensure_local_files, load_config, load_glossary, save_glossary, update_config
 from core.asr import ASREngine
 from core.gpu import get_gpu_telemetry_async
 from core.jobs import (
@@ -179,44 +179,43 @@ def _parse_bool_query(value: str | bool, name: str = "use_glossary") -> bool:
 
 def create_app() -> FastAPI:
     initial_cfg = load_config()
-    fallback_port = int(initial_cfg.get("server", {}).get("port", 18765))
+    fallback_port = int(initial_cfg["server"]["port"])
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        ensure_local_files()
         cfg = load_config()
         asr_cfg = cfg["asr"]
         tr_cfg = cfg["translator"]
 
         asr = ASREngine(
             model_path=asr_cfg["model_path"],
-            device=str(asr_cfg.get("device", "cpu")),
-            compute_type=str(asr_cfg.get("compute_type", "int8")),
-            cpu_threads=int(asr_cfg.get("cpu_threads", 8)),
-            default_language=str(asr_cfg.get("language", "ja")),
-            sensevoice_model_path=asr_cfg.get("sensevoice_model_path"),
-            sensevoice_tokens_path=asr_cfg.get("sensevoice_tokens_path"),
-            sensevoice_use_itn=bool(asr_cfg.get("sensevoice_use_itn", True)),
+            device=str(asr_cfg["device"]),
+            compute_type=str(asr_cfg["compute_type"]),
+            cpu_threads=int(asr_cfg["cpu_threads"]),
+            default_language=str(asr_cfg["language"]),
+            sensevoice_model_path=asr_cfg["sensevoice_model_path"],
+            sensevoice_tokens_path=asr_cfg["sensevoice_tokens_path"],
+            sensevoice_use_itn=bool(asr_cfg["sensevoice_use_itn"]),
         )
 
         translator = Translator(
-            ollama_base_url=str(tr_cfg.get("ollama_base_url", "http://127.0.0.1:11434")),
-            live_model=str(tr_cfg.get("live_model", "sakura-1.5b:latest")),
-            quality_model=str(
-                tr_cfg.get("quality_model", "hf.co/SakuraLLM/GalTransl-v4-4B-2601:Q5_K_S")
-            ),
-            live_num_ctx=int(tr_cfg.get("live_num_ctx", 2048)),
-            live_history_turns=int(tr_cfg.get("live_history_turns", 2)),
-            live_timeout_sec=float(tr_cfg.get("live_timeout_sec", 2.5)),
-            quality_num_ctx=int(tr_cfg.get("quality_num_ctx", 4096)),
-            quality_history_turns=int(tr_cfg.get("quality_history_turns", 6)),
-            quality_timeout_sec=float(tr_cfg.get("quality_timeout_sec", 45.0)),
-            timeout_sec=float(tr_cfg.get("timeout_sec", 15.0)),
-            opencc_config=str(tr_cfg.get("opencc_config", "s2twp")),
-            keep_alive=str(tr_cfg.get("keep_alive", "10m")),
-            profiles=tr_cfg.get("profiles"),
-            live_profile=str(tr_cfg.get("live_profile", "local_sakura")),
-            quality_profile=str(tr_cfg.get("quality_profile", "local_galtransl")),
-            allow_insecure_local_remote=bool(tr_cfg.get("allow_insecure_local_remote", False)),
+            ollama_base_url=str(tr_cfg["ollama_base_url"]),
+            live_model=str(tr_cfg["live_model"]),
+            quality_model=str(tr_cfg["quality_model"]),
+            live_num_ctx=int(tr_cfg["live_num_ctx"]),
+            live_history_turns=int(tr_cfg["live_history_turns"]),
+            live_timeout_sec=float(tr_cfg["live_timeout_sec"]),
+            quality_num_ctx=int(tr_cfg["quality_num_ctx"]),
+            quality_history_turns=int(tr_cfg["quality_history_turns"]),
+            quality_timeout_sec=float(tr_cfg["quality_timeout_sec"]),
+            timeout_sec=float(tr_cfg["timeout_sec"]),
+            opencc_config=str(tr_cfg["opencc_config"]),
+            keep_alive=str(tr_cfg["keep_alive"]),
+            profiles=tr_cfg["profiles"],
+            live_profile=str(tr_cfg["live_profile"]),
+            quality_profile=str(tr_cfg["quality_profile"]),
+            allow_insecure_local_remote=bool(tr_cfg["allow_insecure_local_remote"]),
         )
         live = LivePipeline(cfg=cfg, asr=asr, translator=translator)
         jobs = JobManager(cfg=cfg, asr=asr, translator=translator)

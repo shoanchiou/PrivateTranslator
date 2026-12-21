@@ -18,7 +18,7 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from api import app as fastapi_app
-from core import load_config
+from core import ensure_local_files, load_config
 from ui.desktop_app import (
     get_app_data_dir,
     get_autostart_enabled,
@@ -507,6 +507,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
     quiet_startup = bool(args.no_overlay and not args.open_console)
 
+    ensure_local_files()
     cfg = load_config()
     srv_cfg = cfg.get("server", {})
     host = str(srv_cfg.get("host", "127.0.0.1")).strip()

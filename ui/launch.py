@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 
-from core import PROJECT_ROOT, load_config
+from core import PROJECT_ROOT, ensure_local_files, load_config
 from ui.desktop_app import open_console_app_window
 
 
@@ -47,6 +47,7 @@ def ready(host: str, port: int) -> bool:
 
 
 def main() -> int:
+    ensure_local_files()
     server = load_config()["server"]
     host, port = server["host"], int(server["port"])
     if host not in ("127.0.0.1", "localhost"):

@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 output/
 models/
+/config.json
+/glossary.json
 secrets.local.json*
 *.local.json
 *.local.json.tmp
