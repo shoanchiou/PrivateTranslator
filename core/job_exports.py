@@ -1,0 +1,128 @@
+"""Render job outputs, commit files with rollback and publish the download index."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from pathlib import Path
+from typing import Any
+
+from core.job_models import PREVIEW_LIMIT, JobRecord
+from core.media import MediaCancelledError
+from core.subtitles import SubtitleDocument, render_document
+
+logger = logging.getLogger(__name__)
+
+
+def safe_unlink(path: Path) -> None:
+    try:
+        if path.is_file():
+            path.unlink()
+    except OSError as exc:
+        logger.debug("Cleanup unlink warning for %s: %r", path, exc)
+
+
+def safe_rmdir_if_empty(directory: Path) -> None:
+    try:
+        if directory.is_dir() and not any(directory.iterdir()):
+            directory.rmdir()
+    except OSError:
+        pass
+
+
+def build_export_specs(doc: SubtitleDocument, stem: str) -> list[tuple[str, str, str, str, str]]:
+    # (key, label, download_filename, format, mode)
+    if doc.source_format == "txt":
+        return [
+            ("txt_zh", "繁中 TXT", f"{stem}.zh_tw.txt", "txt", "translation"),
+            ("txt_bilingual", "雙語 TXT", f"{stem}.bilingual.txt", "txt", "bilingual"),
+        ]
+    return [
+        ("srt_zh", "繁中 SRT", f"{stem}.zh_tw.srt", "srt", "translation"),
+        ("srt_bilingual", "雙語 SRT", f"{stem}.bilingual.srt", "srt", "bilingual"),
+        ("txt_zh", "繁中 TXT", f"{stem}.zh_tw.txt", "txt", "translation"),
+        ("txt_bilingual", "雙語 TXT", f"{stem}.bilingual.txt", "txt", "bilingual"),
+        ("lrc_zh", "繁中 LRC", f"{stem}.zh_tw.lrc", "lrc", "translation"),
+        ("lrc_bilingual", "雙語 LRC", f"{stem}.bilingual.lrc", "lrc", "bilingual"),
+    ]
+
+
+def write_bytes(path: Path, data: bytes) -> None:
+    path.write_bytes(data)
+
+
+def commit_tmp_files(pairs: list[tuple[Path, Path]]) -> None:
+    moved: list[Path] = []
+    try:
+        for tmp_path, final_path in pairs:
+            os.replace(tmp_path, final_path)
+            moved.append(final_path)
+    except BaseException:
+        for path in moved:
+            try:
+                if path.is_file():
+                    path.unlink()
+            except OSError:
+                pass
+        raise
+
+async def export_document(job: JobRecord, doc: SubtitleDocument, cue_line_no: dict[int, int]) -> None:
+    job_dir = Path(job.output_dir)
+    tmp_paths: list[Path] = []
+    try:
+        job.stage = "export"
+        specs = build_export_specs(doc, job.safe_stem)
+        commit_pairs: list[tuple[Path, Path]] = []
+        outputs_meta: list[dict[str, Any]] = []
+        file_map: dict[str, tuple[Path, str]] = {}
+
+        for i, (key, label, dl_name, out_fmt, out_mode) in enumerate(specs, start=1):
+            if job._cancel_event.is_set():
+                raise MediaCancelledError("任務已取消")
+            rendered = await asyncio.to_thread(render_document, doc, out_fmt, out_mode)
+            tmp_path = job_dir / f".{key}.tmp"
+            final_path = job_dir / dl_name
+            tmp_paths.append(tmp_path)
+            await asyncio.to_thread(write_bytes, tmp_path, rendered)
+            commit_pairs.append((tmp_path, final_path))
+            file_map[key] = (final_path, dl_name)
+            outputs_meta.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "filename": dl_name,
+                    "format": out_fmt,
+                    "mode": out_mode,
+                    "bytes": len(rendered),
+                    "url": f"/v1/jobs/{job.id}/download/{key}",
+                }
+            )
+            job.progress = i / max(1, len(specs))
+
+        if job._cancel_event.is_set():
+            raise MediaCancelledError("任務已取消")
+
+        await asyncio.to_thread(commit_tmp_files, commit_pairs)
+    except BaseException:
+        for path in tmp_paths:
+            safe_unlink(path)
+        raise
+
+    job._file_map = file_map
+    job.outputs = outputs_meta
+    all_items = [
+        {
+            "id": c.id,
+            "line_number": cue_line_no.get(c.id, c.id) if cue_line_no else c.id,
+            "start_ms": c.start_ms,
+            "end_ms": c.end_ms,
+            "ja": c.text,
+            "zh_tw": c.translation or c.text,
+            "truncated": c.truncated,
+            "error": c.error,
+        }
+        for c in doc.cues
+    ]
+    job._items = all_items
+    job.preview = all_items[:PREVIEW_LIMIT]
+    job.progress = 1.0

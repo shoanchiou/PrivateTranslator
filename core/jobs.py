@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 import shutil
 import time
@@ -17,6 +16,14 @@ from typing import Any
 
 from core import PROJECT_ROOT, load_glossary
 from core.asr import ASREngine
+from core.job_exports import (
+    build_export_specs,
+    commit_tmp_files,
+    export_document,
+    safe_rmdir_if_empty,
+    safe_unlink,
+    write_bytes,
+)
 from core.job_models import (
     ACTIVE_STATUSES,
     ERROR_LOG_LIMIT,
@@ -33,7 +40,6 @@ from core.subtitles import (
     Cue,
     SubtitleDocument,
     parse_document,
-    render_document,
 )
 from core.translator import (
     EndpointMismatchError,
@@ -275,21 +281,8 @@ class JobManager:
     def _write_chunk(fh, chunk: bytes) -> None:
         fh.write(chunk)
 
-    @staticmethod
-    def _safe_unlink(path: Path) -> None:
-        try:
-            if path.is_file():
-                path.unlink()
-        except OSError as exc:
-            logger.debug("Cleanup unlink warning for %s: %r", path, exc)
-
-    @staticmethod
-    def _safe_rmdir_if_empty(directory: Path) -> None:
-        try:
-            if directory.is_dir() and not any(directory.iterdir()):
-                directory.rmdir()
-        except OSError:
-            pass
+    _safe_unlink = staticmethod(safe_unlink)
+    _safe_rmdir_if_empty = staticmethod(safe_rmdir_if_empty)
 
     async def create_and_start_from_stream(
         self,
@@ -492,41 +485,9 @@ class JobManager:
                     self._active_job_id = None
                 self._maybe_release_session()
 
-    def _build_export_specs(self, doc: SubtitleDocument, stem: str) -> list[tuple[str, str, str, str, str]]:
-        # (key, label, download_filename, format, mode)
-        if doc.source_format == "txt":
-            return [
-                ("txt_zh", "繁中 TXT", f"{stem}.zh_tw.txt", "txt", "translation"),
-                ("txt_bilingual", "雙語 TXT", f"{stem}.bilingual.txt", "txt", "bilingual"),
-            ]
-        return [
-            ("srt_zh", "繁中 SRT", f"{stem}.zh_tw.srt", "srt", "translation"),
-            ("srt_bilingual", "雙語 SRT", f"{stem}.bilingual.srt", "srt", "bilingual"),
-            ("txt_zh", "繁中 TXT", f"{stem}.zh_tw.txt", "txt", "translation"),
-            ("txt_bilingual", "雙語 TXT", f"{stem}.bilingual.txt", "txt", "bilingual"),
-            ("lrc_zh", "繁中 LRC", f"{stem}.zh_tw.lrc", "lrc", "translation"),
-            ("lrc_bilingual", "雙語 LRC", f"{stem}.bilingual.lrc", "lrc", "bilingual"),
-        ]
-
-    @staticmethod
-    def _write_bytes_sync(path: Path, data: bytes) -> None:
-        path.write_bytes(data)
-
-    @staticmethod
-    def _commit_tmp_files(pairs: list[tuple[Path, Path]]) -> None:
-        moved: list[Path] = []
-        try:
-            for tmp_path, final_path in pairs:
-                os.replace(tmp_path, final_path)
-                moved.append(final_path)
-        except BaseException:
-            for path in moved:
-                try:
-                    if path.is_file():
-                        path.unlink()
-                except OSError:
-                    pass
-            raise
+    _build_export_specs = staticmethod(build_export_specs)
+    _write_bytes_sync = staticmethod(write_bytes)
+    _commit_tmp_files = staticmethod(commit_tmp_files)
 
     async def _run_worker(self, first_job: JobRecord, first_input: Path) -> None:
         current_pair: tuple[JobRecord, Path] | None = (first_job, first_input)
@@ -558,7 +519,6 @@ class JobManager:
 
     async def _execute_single_job(self, job: JobRecord, input_path: Path) -> None:
         job_dir = Path(job.output_dir)
-        tmp_paths: list[Path] = []
         committed = False
         loop = asyncio.get_running_loop()
 
@@ -689,59 +649,8 @@ class JobManager:
                 raise MediaCancelledError("任務已取消")
 
             # --- Stage 3: Atomic Export ---
-            job.stage = "export"
-            specs = self._build_export_specs(doc, job.safe_stem)
-            commit_pairs: list[tuple[Path, Path]] = []
-            outputs_meta: list[dict[str, Any]] = []
-            file_map: dict[str, tuple[Path, str]] = {}
-
-            for i, (key, label, dl_name, out_fmt, out_mode) in enumerate(specs, start=1):
-                if job._cancel_event.is_set():
-                    raise MediaCancelledError("任務已取消")
-                rendered = await asyncio.to_thread(render_document, doc, out_fmt, out_mode)
-                tmp_path = job_dir / f".{key}.tmp"
-                final_path = job_dir / dl_name
-                tmp_paths.append(tmp_path)
-                await asyncio.to_thread(self._write_bytes_sync, tmp_path, rendered)
-                commit_pairs.append((tmp_path, final_path))
-                file_map[key] = (final_path, dl_name)
-                outputs_meta.append(
-                    {
-                        "key": key,
-                        "label": label,
-                        "filename": dl_name,
-                        "format": out_fmt,
-                        "mode": out_mode,
-                        "bytes": len(rendered),
-                        "url": f"/v1/jobs/{job.id}/download/{key}",
-                    }
-                )
-                job.progress = i / max(1, len(specs))
-
-            if job._cancel_event.is_set():
-                raise MediaCancelledError("任務已取消")
-
-            await asyncio.to_thread(self._commit_tmp_files, commit_pairs)
+            await export_document(job, doc, cue_line_no)
             committed = True
-
-            job._file_map = file_map
-            job.outputs = outputs_meta
-            all_items = [
-                {
-                    "id": c.id,
-                    "line_number": cue_line_no.get(c.id, c.id) if cue_line_no else c.id,
-                    "start_ms": c.start_ms,
-                    "end_ms": c.end_ms,
-                    "ja": c.text,
-                    "zh_tw": c.translation or c.text,
-                    "truncated": c.truncated,
-                    "error": c.error,
-                }
-                for c in doc.cues
-            ]
-            job._items = all_items
-            job.preview = all_items[:PREVIEW_LIMIT]
-            job.progress = 1.0
             job.status = (
                 "completed_with_errors"
                 if (job.failed_cues > 0 or job.truncated_cues > 0)
@@ -771,8 +680,6 @@ class JobManager:
             # Always clean temporary input and uncommitted .tmp artifacts AFTER native calls return.
             self._safe_unlink(input_path)
             if not committed:
-                for tp in tmp_paths:
-                    self._safe_unlink(tp)
                 self._safe_rmdir_if_empty(job_dir)
             job.finished_at = time.monotonic()
             if self._active_job_id == job.id:
