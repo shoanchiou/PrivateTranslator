@@ -86,6 +86,30 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page["items"][0]["zh_tw"], "TW-a")
         self.assertEqual(page["result_revision"], exact["result_revision"])
 
+    async def test_exact_lookup_and_pagination_beyond_recent_fifty(self):
+        job = await self.upload(b"a\nb", client_request_id="first")
+        await self.wait()
+        self.assertFalse(job._items)
+        page = (await self.client.get(f"/v1/jobs/{job.id}/items?offset=1&limit=1")).json()
+        self.assertEqual(page["items"][0]["zh_tw"], "TW-b")
+        self.assertEqual(page["result_revision"], job.result_revision)
+        for n in range(51):
+            other = copy.copy(job)
+            other.id = f"{n:012x}"
+            other.client_request_id = f"new-{n}"
+            other.created_at_ms += n + 1
+            other.outputs, other.published_version = [], None
+            other.status = "cancelled"
+            await self.manager.store.save(other)
+        await self.manager.shutdown()
+        await self.start()
+        first = (await self.client.get("/v1/jobs")).json()
+        self.assertEqual(len(first["jobs"]), 50)
+        self.assertNotIn(job.id, {j["id"] for j in first["jobs"]})
+        second = (await self.client.get("/v1/jobs?cursor=" + first["next_cursor"])).json()
+        self.assertEqual(len(second["jobs"]), 2)
+        self.assertEqual((await self.client.get("/v1/jobs/by-request/first")).json()["id"], job.id)
+
     async def test_revision_archive_and_explicit_delete_preserves_unregistered_files(self):
         job = await self.upload(b"x", client_request_id="control-id")
         await self.wait()

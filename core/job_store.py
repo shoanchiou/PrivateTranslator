@@ -256,9 +256,18 @@ class JobStore:
         return result
 
     def items(self, jid: str, offset: int, limit: int):
+        # Reads run together on the single database thread. A new publication
+        # cannot interleave between the revision lookup and reading this page.
+        rec = self.db.execute("SELECT record FROM jobs WHERE job_id=?", (jid,)).fetchone()
+        if rec is None:
+            raise JobError("JOB_NOT_FOUND", status=404)
+        data = json.loads(rec[0])
         rows = self.db.execute("SELECT data FROM job_items WHERE job_id=? ORDER BY ordinal LIMIT ? OFFSET ?",
                                (jid, limit, offset))
-        return [json.loads(row[0]) for row in rows]
+        page = [json.loads(row[0]) for row in rows]
+        total = data["total_items"] if data["published_version"] else 0
+        return dict(items=page, total=total, has_more=offset + len(page) < total,
+                    result_revision=data["result_revision"], published_version=data["published_version"])
 
     def start_retry(self, data):
         jid = data["id"]

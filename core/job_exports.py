@@ -159,4 +159,5 @@ async def export_document(job: JobRecord, doc: SubtitleDocument, cue_line_no: di
         draft.recoverable = False
         draft.result_revision += 1
         await store.save(draft, publish=True)
+        draft._items = []  # full results are paged from SQLite
     job.__dict__.update(vars(draft))

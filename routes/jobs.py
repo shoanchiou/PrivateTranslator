@@ -188,10 +188,9 @@ async def jobs_items(
         raise HTTPException(status_code=404, detail="找不到指定的任務")
     if jobs.store:
         job = _job(request, job_id)
-        if job.published_version and not job._items:
-            page = await jobs.store.call(jobs.store.items, job_id, offset, limit)
-            data.update(items=page, total=job.total_items, has_more=offset + len(page) < job.total_items)
         data.update(instance_id=request.app.state.instance_id, result_revision=job.result_revision)
+        if job.published_version:
+            data.update(await jobs.store.call(jobs.store.items, job_id, offset, limit))
     return data
 
 
