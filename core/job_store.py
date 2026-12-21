@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from core.job_checkpoints import repair_parts
+from core.job_catalog import legacy_outputs
 from core.job_files import JOB_ID, canonical, file_hash, safe_path
 from core.job_models import ACTIVE_STATUSES, TERMINAL_STATUSES, JobError, JobRecord
 
@@ -128,6 +129,9 @@ class JobStore:
         if not exists:
             db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
         records = self._recover()
+        self.deleted = {row[0] for row in db.execute("SELECT request_id FROM request_tombstones")}
+        for job in legacy_outputs(self, records):
+            records[job.id] = job
         self.ready = True
         return records
 
@@ -216,6 +220,8 @@ class JobStore:
                         raise ValueError
                 if not isinstance(job.outputs, list) or not isinstance(job.policy, dict):
                     raise ValueError
+                if not isinstance(job.policy.get("profile", {}), dict):
+                    raise ValueError
                 job.to_summary()
                 self.input_path(job)
                 self.output_path(jid, None, job.safe_stem)
@@ -228,10 +234,13 @@ class JobStore:
                 elif job.status in ACTIVE_STATUSES:
                     job.transition("interrupted")
                     job.recoverable = True
-                if job.recoverable and not self.input_path(job).is_file():
+                if (job.recoverable or job.status == "paused") and not self.input_path(job).is_file():
+                    job.transition("failed")
                     job.error_code = "INPUT_MISSING"
                     job.recoverable = False
                 for output in job.outputs:
+                    if not isinstance(output, dict) or not isinstance(output.get("key"), str):
+                        raise ValueError
                     path = self.output_path(jid, job.published_version, output["filename"])
                     if path.is_file() and path.stat().st_size == output["bytes"]:
                         job._file_map[output["key"]] = (path, output["filename"])

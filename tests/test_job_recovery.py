@@ -80,6 +80,83 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post(path, content=b"a")).json()["id"], jid)
         self.tr.translate_line.assert_awaited_once()
         self.assertEqual((await self.client.get(f"/v1/jobs/{jid}/download/txt_zh")).status_code, 200)
+        exact = (await self.client.get("/v1/jobs/by-request/once")).json()
+        self.assertEqual((exact["id"], exact["published_version"], exact["instance_id"]), (jid, 1, "instance"))
+        page = (await self.client.get(f"/v1/jobs/{jid}/items")).json()
+        self.assertEqual(page["items"][0]["zh_tw"], "TW-a")
+        self.assertEqual(page["result_revision"], exact["result_revision"])
+
+    async def test_revision_archive_and_explicit_delete_preserves_unregistered_files(self):
+        job = await self.upload(b"x", client_request_id="control-id")
+        await self.wait()
+        path = "/v1/jobs/" + job.id
+        local = self.manager.store.output_path(job.id, 1, "user_notes.txt")
+        local.write_bytes(b"notes")
+        body = {"expected_instance_id": "previous", "expected_revision": job.revision}
+        self.assertEqual((await self.client.post(path + "/archive", json=body)).json()["code"], "STALE_INSTANCE")
+        body["expected_instance_id"] = "instance"
+        self.assertTrue((await self.client.post(path + "/archive", json=body)).json()["archived"])
+        self.assertEqual((await self.client.get("/v1/jobs")).json()["jobs"], [])
+        self.assertEqual((await self.client.get("/v1/jobs?archived=true")).json()["jobs"][0]["id"], job.id)
+        self.assertEqual((await self.client.post(path + "/restore", json=body)).json()["code"], "REVISION_CONFLICT")
+        body["expected_revision"] = job.revision
+        self.assertFalse((await self.client.post(path + "/restore", json=body)).json()["archived"])
+        body.update(expected_revision=job.revision, confirm_delete=True)
+        self.assertEqual((await self.client.request("DELETE", path, json=body)).status_code, 403)
+        headers = {"X-PT-Admin-Token": "local"}
+        self.manager.leases[job.id] = 1
+        denied = await self.client.request("DELETE", path, headers=headers, json=body)
+        self.assertEqual(denied.json()["code"], "OUTPUT_IN_USE")
+        self.manager.leases.clear()
+        done = await self.client.request("DELETE", path, headers=headers, json=body)
+        self.assertEqual(done.status_code, 200, done.text)
+        self.assertEqual(local.read_bytes(), b"notes")
+        self.assertFalse(self.manager.store.input_path(job).exists())
+        self.assertEqual((await self.client.get("/v1/jobs/by-request/control-id")).status_code, 410)
+
+    async def test_legacy_outputs_are_read_only(self):
+        await self.manager.shutdown()
+        folder = self.manager.output_root / "aabbccddeeff"
+        folder.mkdir()
+        old = folder / "old.zh_tw.txt"
+        old.write_bytes(b"legacy")
+        await self.start()
+        path = "/v1/jobs/" + folder.name
+        detail = (await self.client.get(path)).json()
+        self.assertTrue(detail["legacy"])
+        self.assertFalse(detail["can_resume"])
+        self.assertEqual((await self.client.get(path + "/download/txt_zh")).content, b"legacy")
+        with self.assertRaises(JobError):
+            await self.manager.change(folder.name, "delete")
+        self.assertEqual(old.read_bytes(), b"legacy")
+
+    async def test_api_pause_and_resume_with_revision(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def block(_):
+            entered.set()
+            await release.wait()
+        self.tr.prepare_mode.side_effect = block
+        job = await self.upload()
+        await asyncio.wait_for(entered.wait(), 4)
+        path = "/v1/jobs/" + job.id
+        body = {"expected_instance_id": "instance", "expected_revision": job.revision}
+        try:
+            paused = await self.client.post(path + "/pause", json=body)
+            self.assertEqual(paused.status_code, 202, paused.text)
+            self.assertEqual(paused.json()["status"], "pausing")
+        finally:
+            release.set()
+        await self.wait()
+        detail = (await self.client.get(path)).json()
+        self.assertTrue(detail["can_resume"])
+        self.assertEqual(detail["checkpoint"]["event_seq"], 0)
+        body["expected_revision"] = detail["revision"]
+        self.assertTrue((await self.client.get(path + "/compatibility")).json()["compatible"])
+        resumed = await self.client.post(path + "/resume", json=body)
+        self.assertEqual(resumed.status_code, 202)
+        await self.wait()
+        self.assertEqual(self.tr.translate_line.await_count, 2)
 
     async def test_shutdown_preserves_queue_and_requires_manual_resume(self):
         entered, resume = asyncio.Event(), asyncio.Event()

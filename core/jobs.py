@@ -18,6 +18,9 @@ from typing import Any
 
 from core import PROJECT_ROOT
 from core.asr import ASREngine
+from core.job_catalog import delete_registered
+from core.job_contract import load_document
+from core.job_checkpoints import restore
 from core.job_executor import JobExecutor
 from core.job_exports import (
     build_export_specs,
@@ -89,6 +92,8 @@ class JobManager:
         self.translator = translator
         self.output_root = Path(output_root) if output_root is not None else (PROJECT_ROOT / "output")
         self._jobs: dict[str, JobRecord] = {}
+        self.capacity = MAX_QUEUED_JOBS + 1
+        self.leases: dict[str, int] = {}
         self._active_job_id: str | None = None
         self._active_task: asyncio.Task | None = None
         self._worker_task: asyncio.Task | None = None
@@ -186,6 +191,11 @@ class JobManager:
         rec = self._jobs.get(job_id)
         if rec is None:
             return None
+        if self.store:
+            if rec.delete_pending or not rec._file_map:
+                return None
+            folder = self.store.output_path(job_id, rec.published_version)
+            return folder if folder.is_dir() else None
         resolved = Path(rec.output_dir).resolve()
         expected_root = self.output_root.resolve()
         if resolved.parent != expected_root or not resolved.is_dir():
@@ -290,6 +300,11 @@ class JobManager:
         job = self._jobs.get(jid)
         if not job or job.delete_pending:
             return None
+        if job.status == "legacy":
+            entry = job._file_map.get(key)
+            if entry and self.store.output_path(jid, None, entry[1]).is_file():
+                return entry
+            return None
         if self.store and job.published_version:
             files = job.outputs
             if version is not None and version != job.published_version:
@@ -322,6 +337,64 @@ class JobManager:
     _safe_unlink = staticmethod(safe_unlink)
     _safe_rmdir_if_empty = staticmethod(safe_rmdir_if_empty)
 
+    async def compatibility(self, job):
+        blocking, warnings, confirmations = [], [], []
+        if not self.store or not job.policy or job.status == "legacy" or job.delete_pending:
+            blocking.append("INVALID_JOB_STATE")
+        else:
+            try:
+                await asyncio.to_thread(self.store.verify_input, job)
+                await asyncio.to_thread(read_snapshot, self.store, job)
+                check_policy(self.cfg, self.translator, job)
+                if job.document_sha256:
+                    doc = await asyncio.to_thread(load_document, self.store, job)
+                    await self.store.call(restore, self.store, job, doc)
+                if job.use_glossary:
+                    try:
+                        current = digest(canonical(await asyncio.to_thread(glossary, True)))
+                    except JobError:
+                        current = None
+                    if current != job.policy["glossary"]:
+                        warnings.append("GLOSSARY_CHANGED")
+                        confirmations.append("use_original_glossary")
+                if job.policy["profile"]["kind"] == "openai_compat":
+                    confirmations.append("confirm_remote")
+            except JobError as exc:
+                blocking.append(exc.code)
+            except (OSError, KeyError, ValueError, TypeError):
+                blocking.append("CHECKPOINT_INVALID")
+        return {"job_id": job.id, "compatible": not blocking, "confirmation_required": bool(confirmations),
+                "warning_codes": warnings, "blocking_codes": blocking, "required_confirmations": confirmations}
+
+    async def change_all(self, action):
+        async with self._control_lock:
+            if self._shutting_down:
+                raise ServiceShuttingDownError()
+            if action == "cancel":
+                reply = self.cancel_all_jobs()
+                ids = reply["cancelled_ids"]
+            else:
+                ids = []
+                for job in self._jobs.values():
+                    if job.status in ("queued", "running") and not job._publishing:
+                        self._pause(job)
+                        ids.append(job.id)
+                reply = {"paused_ids": ids, "jobs": self.list_jobs(), **self.get_queue_stats()}
+            for jid in ids:
+                await self._save(self._jobs[jid])
+            return reply
+
+    def _pause(self, job):
+        if job.status == "queued":
+            self._queue = deque(pair for pair in self._queue if pair[0] is not job)
+            job.transition("paused")
+            self._maybe_release_session()
+        elif job.status == "running":
+            job._pause_event.set()
+            job.transition("pausing")
+        elif job.status not in {"paused", "pausing"}:
+            raise JobError("INVALID_JOB_STATE")
+
     async def change(self, jid, action, *, revision=None, expected_endpoint_sig=None,
                      confirm_remote=False, use_original_glossary=False):
         async with self._control_lock:
@@ -330,22 +403,34 @@ class JobManager:
                 raise JobError("JOB_NOT_FOUND", status=404)
             if self._shutting_down:
                 raise ServiceShuttingDownError()
-            if job._publishing or job.delete_pending or job.status == "legacy":
+            if job._publishing or (job.delete_pending and action != "delete") or job.status == "legacy":
                 raise JobError("INVALID_JOB_STATE")
             if revision is not None and revision != job.revision:
                 raise JobError("REVISION_CONFLICT")
             if action == "cancel":
                 self.cancel_job(jid)
             elif action == "pause":
-                if job.status == "queued":
-                    self._queue = deque(pair for pair in self._queue if pair[0] is not job)
-                    job.transition("paused")
-                    self._maybe_release_session()
-                elif job.status == "running":
-                    job._pause_event.set()
-                    job.transition("pausing")
-                elif job.status not in {"paused", "pausing"}:
+                self._pause(job)
+            elif action in ("archive", "restore", "delete"):
+                if not self.store or job.status in ACTIVE_STATUSES:
                     raise JobError("INVALID_JOB_STATE")
+                if action == "delete":
+                    if self.leases.get(jid):
+                        raise JobError("OUTPUT_IN_USE")
+                    job.delete_pending = True
+                    job.revision += 1
+                    await self._save(job)
+                    try:
+                        await self.store.call(delete_registered, self.store, job)
+                    except OSError:
+                        return {"id": jid, "delete_pending": True}
+                    if job.client_request_id:
+                        self.store.deleted.add(job.client_request_id)
+                    del self._jobs[jid]
+                    return {"id": jid, "deleted": True}
+                if job.archived != (action == "archive"):
+                    job.archived = action == "archive"
+                    job.revision += 1
             elif action in ("resume", "retry-failed"):
                 retry = action == "retry-failed"
                 if not self.store or job.archived:
@@ -358,12 +443,12 @@ class JobManager:
                     raise JobError("INVALID_JOB_STATE")
                 self._require_capacity()
                 # Validate on the disk thread before acquiring the shared translator.
-                path = await asyncio.to_thread(self.store.verify_input, job)
-                await asyncio.to_thread(read_snapshot, self.store, job)
-                if job.use_glossary and not use_original_glossary:
-                    current = await asyncio.to_thread(glossary, True)
-                    if digest(canonical(current)) != job.policy["glossary"]:
-                        raise JobError("GLOSSARY_CONFIRM_REQUIRED")
+                report = await self.compatibility(job)
+                if report["blocking_codes"]:
+                    raise JobError(report["blocking_codes"][0])
+                if "use_original_glossary" in report["required_confirmations"] and not use_original_glossary:
+                    raise JobError("GLOSSARY_CONFIRM_REQUIRED")
+                path = self.store.input_path(job)
                 check_policy(self.cfg, self.translator, job)
                 if expected_endpoint_sig and expected_endpoint_sig != job.expected_endpoint_sig:
                     raise JobError("ENDPOINT_MISMATCH")
@@ -402,6 +487,8 @@ class JobManager:
             return job.to_dict()
 
     def by_request(self, request_id):
+        if self.store and request_id in self.store.deleted:
+            raise JobError("REQUEST_DELETED", status=410)
         return next((r for r in self._jobs.values() if r.client_request_id == request_id), None)
 
     def _require_capacity(self):

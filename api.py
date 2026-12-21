@@ -21,6 +21,7 @@ from core import ensure_local_files, load_config, load_glossary, save_glossary, 
 from core.asr import ASREngine
 from core.gpu import get_gpu_telemetry_async
 from core.jobs import JobManager
+from core.job_models import JobError
 from core.live import LivePipeline
 from core.translator import (
     EndpointMismatchError,
@@ -29,7 +30,7 @@ from core.translator import (
     TranslatorBusyError,
     TranslatorFatalError,
 )
-from routes.common import ensure_not_shutting_down
+from routes.common import _read_json_body, ensure_not_shutting_down
 from routes.jobs import _parse_bool_query, router as jobs_router
 
 logging.basicConfig(
@@ -121,34 +122,6 @@ def _validate_local_request(headers: Any, scope: dict[str, Any], fallback_port: 
     if origin_port != server_port:
         return False, "Untrusted Origin port"
     return True, ""
-
-
-async def _read_json_body(request: Request, max_bytes: int = _MAX_JSON_BYTES, allow_empty: bool = False) -> Any:
-    raw_len = request.headers.get("content-length")
-    if raw_len is not None:
-        try:
-            declared = int(raw_len)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="無效的 Content-Length") from exc
-        if declared > max_bytes:
-            raise HTTPException(status_code=413, detail=f"請求內容超過 {max_bytes} 位元組上限")
-
-    buf = bytearray()
-    async for chunk in request.stream():
-        if not chunk:
-            continue
-        buf.extend(chunk)
-        if len(buf) > max_bytes:
-            raise HTTPException(status_code=413, detail=f"請求內容超過 {max_bytes} 位元組上限")
-
-    if not buf or (allow_empty and not buf.strip()):
-        if allow_empty:
-            return None
-        raise HTTPException(status_code=400, detail="請求內容不可為空")
-    try:
-        return json.loads(buf.decode("utf-8"))
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="無效的 JSON 內容") from exc
 
 
 def _extract_message_text(content: Any) -> str:
@@ -249,6 +222,16 @@ def create_app() -> FastAPI:
                 status_code=403,
                 detail="缺少或無效的本機管理憑證（請重新整理控制台）",
             )
+
+    @app.exception_handler(JobError)
+    async def job_error(request: Request, exc: JobError):
+        jid = request.path_params.get("job_id")
+        job = app.state.jobs._jobs.get(jid)
+        return JSONResponse(status_code=exc.status, content={
+            "detail": exc.detail, "code": exc.code, "job_id": jid,
+            "instance_id": getattr(app.state, "instance_id", None),
+            "current_revision": job.revision if job else None, "retryable": exc.status in (429, 503),
+        })
 
     @app.middleware("http")
     async def local_origin_guard(request: Request, call_next):
