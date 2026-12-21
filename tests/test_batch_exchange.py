@@ -66,8 +66,14 @@ class BundleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.document.cues[0].translation, "A\nB")
         self.assertEqual(merge_bundle_results(latest, validated).new_events, ())
         for key, _, _, fmt, mode in build_export_specs(plan.document, "sample"):
-            path, _ = await self.manager.download(self.jid, key)
-            self.assertEqual(render_document(plan.document, fmt, mode), path.read_bytes())
+            expected = render_document(plan.document, fmt, mode)
+            if key == "srt_bilingual":
+                path, _ = await self.manager.download(self.jid, key)
+                self.assertEqual(expected, path.read_bytes())
+            else:
+                self.assertIsNone(await self.manager.download(self.jid, key))
+                rendered, _ = await self.manager.render_output(self.jid, key)
+                self.assertEqual(expected, rendered)
         self.assertEqual(self.tr.translate_line.await_count, 4)
 
     async def test_partial_and_non_overwrite(self):

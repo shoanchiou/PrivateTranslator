@@ -5,6 +5,7 @@ import json
 import re
 from pathlib import Path
 
+from core.job_exports import FORMAT_LABELS, build_format_specs_for_source, sort_primary_first
 from core.job_files import JOB_ID, file_hash
 from core.job_models import ACTIVE_STATUSES, JobError, JobRecord
 
@@ -33,11 +34,12 @@ def legacy_outputs(store, known):
                 if key in job._file_map:
                     continue
                 job.filename = stem
-                job.outputs.append({"key": key, "label": entry.name, "filename": entry.name,
+                job.outputs.append({"key": key, "label": FORMAT_LABELS.get(key, entry.name), "filename": entry.name,
                                     "format": fmt, "mode": "translation" if mode == "zh_tw" else mode,
                                     "bytes": entry.stat().st_size, "url": f"/v1/jobs/{jid}/download/{key}"})
                 job._file_map[key] = (entry, entry.name)
             if job.outputs:
+                job.outputs = sort_primary_first(job.outputs)
                 yield job
         except (JobError, OSError):
             continue
@@ -60,6 +62,62 @@ def capabilities(job):
     }
 
 
+def _available_formats(job):
+    if job.delete_pending:
+        return []
+    if job.status == "legacy":
+        return [
+            {
+                "key": o["key"],
+                "label": o["label"],
+                "filename": o["filename"],
+                "format": o["format"],
+                "mode": o["mode"],
+                "url": o["url"],
+                "on_demand": False,
+            }
+            for o in sort_primary_first(list(job.outputs))
+        ]
+    if not job.published_version or not job.document_sha256:
+        return [
+            {
+                "key": o["key"],
+                "label": o["label"],
+                "filename": o["filename"],
+                "format": o["format"],
+                "mode": o["mode"],
+                "url": o["url"],
+                "on_demand": False,
+            }
+            for o in sort_primary_first(list(job.outputs))
+        ]
+    disk_by_key = {o["key"]: o for o in job.outputs}
+    out = []
+    for key, label, dl_name, out_fmt, out_mode in build_format_specs_for_source(job.source_format, job.safe_stem):
+        disk = disk_by_key.get(key)
+        if disk:
+            out.append({
+                "key": key,
+                "label": label,
+                "filename": disk["filename"],
+                "format": out_fmt,
+                "mode": out_mode,
+                "url": disk["url"],
+                "on_demand": False,
+            })
+        else:
+            out.append({
+                "key": key,
+                "label": label,
+                "filename": dl_name,
+                "format": out_fmt,
+                "mode": out_mode,
+                "url": f"/v1/jobs/{job.id}/download/{key}?version={job.published_version}",
+                "on_demand": True,
+            })
+    return out
+
+
 def project(job, instance, *, detail=False):
     data = job.to_dict() if detail else job.to_summary()
     return {
@@ -67,6 +125,7 @@ def project(job, instance, *, detail=False):
         "revision": job.revision, "result_revision": job.result_revision,
         "source_lang": job.policy.get("source_lang"), "target_lang": "zh-TW",
         "run_kind": job.run_kind, "published_version": job.published_version,
+        "available_formats": _available_formats(job),
         "checkpoint": {"event_seq": job.checkpoint_seq, "last_cue_id": job.last_cue_id,
                        "saved_at_ms": job.checkpoint_ms},
         "created_at_ms": job.created_at_ms, "updated_at_ms": job.updated_at_ms,
@@ -76,8 +135,12 @@ def project(job, instance, *, detail=False):
     }
 
 
-def listing(jobs, instance, limit, cursor, archived):
-    eligible = [job for job in jobs._jobs.values() if job.archived == archived]
+def listing(jobs, instance, limit, cursor, archived, q: str | None = None):
+    needle = (q or "").strip().lower()
+    eligible = [
+        job for job in jobs._jobs.values()
+        if job.archived == archived and (not needle or needle in (job.filename or "").lower())
+    ]
     active = [job for job in eligible if job.status in ACTIVE_STATUSES]
     past = sorted((job for job in eligible if job.status not in ACTIVE_STATUSES),
                   key=lambda j: (j.created_at_ms, j.id), reverse=True)

@@ -6,7 +6,7 @@ import sqlite3
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from core.job_catalog import listing, project
 from core.job_models import JobError
@@ -108,11 +108,12 @@ async def jobs_create(
 
 @router.get("/v1/jobs")
 async def jobs_list(request: Request, limit: int = Query(50, ge=1, le=200),
-                    cursor: str | None = None, archived: bool = False):
+                    cursor: str | None = None, archived: bool = False,
+                    q: str | None = Query(None, max_length=120)):
     jobs = request.app.state.jobs
     if not jobs.store:
         return {"jobs": jobs.list_jobs(), **jobs.get_queue_stats()}
-    return listing(jobs, request.app.state.instance_id, limit, cursor, archived)
+    return listing(jobs, request.app.state.instance_id, limit, cursor, archived, q=q)
 
 
 def _job(request, jid):
@@ -269,6 +270,21 @@ async def jobs_download(request: Request, job_id: str, key: str, version: int | 
 
     try:
         found = await jobs.download(job_id, key, version)
+        if found is None and jobs.store:
+            rendered = await jobs.render_output(job_id, key, version)
+            if rendered is not None:
+                data, download_name = rendered
+                encoded_name = quote(download_name, safe="")
+                release()
+                return Response(
+                    content=data,
+                    media_type="text/plain; charset=utf-8",
+                    headers={
+                        "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}",
+                        "X-Content-Type-Options": "nosniff",
+                        "Cache-Control": "no-store",
+                    },
+                )
     except BaseException:
         release()
         raise

@@ -24,6 +24,7 @@ from core.job_checkpoints import restore
 from core.job_executor import JobExecutor
 from core.job_exports import (
     build_export_specs,
+    build_format_specs_for_source,
     commit_tmp_files,
     safe_rmdir_if_empty,
     safe_unlink,
@@ -43,7 +44,7 @@ from core.job_models import (
     PayloadTooLargeError,
     ServiceShuttingDownError,
 )
-from core.subtitles import ALLOWED_ENCODINGS
+from core.subtitles import ALLOWED_ENCODINGS, render_document
 from core.translator import EndpointMismatchError, Translator
 
 logger = logging.getLogger(__name__)
@@ -311,6 +312,47 @@ class JobManager:
                 files = await self.store.call(self.store.outputs, jid, version)
             return await asyncio.to_thread(self.store.check_file, jid, version or job.published_version, key, files)
         return self.get_download_file(jid, key)
+
+    async def render_output(self, jid: str, key: str, version: int | None = None) -> tuple[bytes, str] | None:
+        """Render non-primary subtitle/text formats on demand from persisted cues and SQLite items."""
+        job = self._jobs.get(jid)
+        if not job or not self.store or job.delete_pending or job.status == "legacy":
+            return None
+        if not job.published_version or not job.document_sha256:
+            return None
+        target_version = version if version is not None else job.published_version
+        if target_version != job.published_version:
+            return None
+        # Never mask a corrupted or missing primary on-disk file by regenerating it.
+        disk_files = await self.store.call(self.store.outputs, jid, target_version)
+        if any(o.get("key") == key for o in disk_files):
+            return None
+        spec = next(
+            (s for s in build_format_specs_for_source(job.source_format, job.safe_stem) if s[0] == key),
+            None,
+        )
+        if spec is None:
+            return None
+        _, _, download_name, out_fmt, out_mode = spec
+        items = await self.store.call(self.store.items_for_version, jid, target_version)
+        if items is None:
+            return None
+        try:
+            doc = await asyncio.to_thread(load_document, self.store, job)
+        except JobError:
+            return None
+        by_id = {int(item["id"]): item for item in items if "id" in item}
+        if len(by_id) != len(doc.cues):
+            return None
+        for cue in doc.cues:
+            item = by_id.get(cue.id)
+            if item is None:
+                return None
+            cue.translation = item.get("zh_tw") or cue.text
+            cue.truncated = bool(item.get("truncated"))
+            cue.error = item.get("error")
+        rendered = await asyncio.to_thread(render_document, doc, out_fmt, out_mode)
+        return rendered, download_name
 
     def get_download_file(self, job_id: str, key: str) -> tuple[Path, str] | None:
         rec = self._jobs.get(job_id)

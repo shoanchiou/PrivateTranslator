@@ -307,9 +307,22 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((job.status, job.published_version, job.failed_cues), ("completed", 2, 0))
         self.assertEqual((await self.client.get(old_url)).content, old)
         self.assertIn(b"TW-b", (await self.client.get(job.outputs[0]["url"])).content)
-        path, _ = await self.manager.download(job.id, "srt_zh")
+        self.assertEqual([o["key"] for o in job.outputs], ["srt_bilingual"])
+        detail = (await self.client.get(f"/v1/jobs/{job.id}")).json()
+        self.assertEqual(detail["available_formats"][0]["key"], "srt_bilingual")
+        self.assertFalse(detail["available_formats"][0]["on_demand"])
+        self.assertTrue(all(f["on_demand"] for f in detail["available_formats"][1:]))
+        on_demand = await self.client.get(f"/v1/jobs/{job.id}/download/srt_zh?version=2")
+        self.assertEqual(on_demand.status_code, 200)
+        self.assertIn(b"TW-b", on_demand.content)
+        self.assertNotIn(b"\nb", on_demand.content)
+        # Non-primary format is not fabricated for stale historical versions.
+        self.assertEqual((await self.client.get(f"/v1/jobs/{job.id}/download/srt_zh?version=1")).status_code, 404)
+        # Tampering the primary on-disk file must fail cleanly without regenerating it.
+        path, _ = await self.manager.download(job.id, "srt_bilingual")
         path.write_bytes(b"x" * path.stat().st_size)
-        self.assertIsNone(await self.manager.download(job.id, "srt_zh"))
+        self.assertIsNone(await self.manager.download(job.id, "srt_bilingual"))
+        self.assertIsNone(await self.manager.render_output(job.id, "srt_bilingual"))
 
     async def test_failed_republish_keeps_prior_version_and_resume_only_exports(self):
         self.tr.translate_line.side_effect = [LineTranslation("a", "", "", False, False, "fail")]
@@ -320,13 +333,21 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             await self.manager.change(job.id, "retry-failed")
             await self.wait()
         self.assertEqual((job.status, job.published_version), ("failed", 1))
-        self.assertIsNotNone(await self.manager.download(job.id, "txt_zh"))
+        self.assertIsNotNone(await self.manager.download(job.id, "txt_bilingual"))
         await self.manager.shutdown()
         await self.start()
         await self.manager.change(job.id, "resume")
         await self.wait()
         self.assertEqual(self.tr.translate_line.await_count, 2)
         self.assertEqual(self.manager._jobs[job.id].published_version, 2)
+
+    async def test_history_search_filters_by_filename(self):
+        await self.upload(b"a", filename="Episode_Alpha.srt")
+        await self.wait()
+        await self.upload(b"b", filename="Movie_Beta.txt")
+        await self.wait()
+        res = (await self.client.get("/v1/jobs?q=alpha")).json()
+        self.assertEqual([j["filename"] for j in res["jobs"]], ["Episode_Alpha.srt"])
 
     async def test_shutdown_waits_for_upload_failure_cleanup(self):
         entered, release = asyncio.Event(), asyncio.Event()

@@ -269,6 +269,20 @@ class JobStore:
         return dict(items=page, total=total, has_more=offset + len(page) < total,
                     result_revision=data["result_revision"], published_version=data["published_version"])
 
+    def items_for_version(self, jid: str, expected_version: int):
+        # Single-thread snapshot guarantees items belong to expected_version.
+        rec = self.db.execute("SELECT record FROM jobs WHERE job_id=?", (jid,)).fetchone()
+        if rec is None:
+            return None
+        data = json.loads(rec[0])
+        if data.get("delete_pending") or data.get("published_version") != expected_version:
+            return None
+        rows = self.db.execute(
+            "SELECT data FROM job_items WHERE job_id=? ORDER BY ordinal",
+            (jid,),
+        )
+        return [json.loads(row[0]) for row in rows]
+
     def start_retry(self, data):
         jid = data["id"]
         with self.transaction() as db:

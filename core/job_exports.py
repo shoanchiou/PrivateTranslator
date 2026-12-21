@@ -34,13 +34,32 @@ def safe_rmdir_if_empty(directory: Path) -> None:
         pass
 
 
-def build_export_specs(doc: SubtitleDocument, stem: str) -> list[tuple[str, str, str, str, str]]:
+FORMAT_LABELS: dict[str, str] = {
+    "srt_bilingual": "雙語 SRT",
+    "srt_zh": "繁中 SRT",
+    "txt_bilingual": "雙語 TXT",
+    "txt_zh": "繁中 TXT",
+    "lrc_bilingual": "雙語 LRC",
+    "lrc_zh": "繁中 LRC",
+}
+
+
+def build_export_specs(
+    doc: SubtitleDocument,
+    stem: str,
+    *,
+    primary_only: bool = False,
+) -> list[tuple[str, str, str, str, str]]:
     # (key, label, download_filename, format, mode)
     if doc.source_format == "txt":
+        if primary_only:
+            return [("txt_bilingual", "雙語 TXT", f"{stem}.bilingual.txt", "txt", "bilingual")]
         return [
             ("txt_zh", "繁中 TXT", f"{stem}.zh_tw.txt", "txt", "translation"),
             ("txt_bilingual", "雙語 TXT", f"{stem}.bilingual.txt", "txt", "bilingual"),
         ]
+    if primary_only:
+        return [("srt_bilingual", "雙語 SRT", f"{stem}.bilingual.srt", "srt", "bilingual")]
     return [
         ("srt_zh", "繁中 SRT", f"{stem}.zh_tw.srt", "srt", "translation"),
         ("srt_bilingual", "雙語 SRT", f"{stem}.bilingual.srt", "srt", "bilingual"),
@@ -49,6 +68,40 @@ def build_export_specs(doc: SubtitleDocument, stem: str) -> list[tuple[str, str,
         ("lrc_zh", "繁中 LRC", f"{stem}.zh_tw.lrc", "lrc", "translation"),
         ("lrc_bilingual", "雙語 LRC", f"{stem}.bilingual.lrc", "lrc", "bilingual"),
     ]
+
+
+def build_format_specs_for_source(
+    source_format: str,
+    stem: str,
+) -> list[tuple[str, str, str, str, str]]:
+    """All downloadable formats ordered with the user's preferred bilingual primary format first."""
+    if source_format == "txt":
+        return [
+            ("txt_bilingual", "雙語 TXT", f"{stem}.bilingual.txt", "txt", "bilingual"),
+            ("txt_zh", "繁中 TXT", f"{stem}.zh_tw.txt", "txt", "translation"),
+        ]
+    return [
+        ("srt_bilingual", "雙語 SRT", f"{stem}.bilingual.srt", "srt", "bilingual"),
+        ("srt_zh", "繁中 SRT", f"{stem}.zh_tw.srt", "srt", "translation"),
+        ("txt_bilingual", "雙語 TXT", f"{stem}.bilingual.txt", "txt", "bilingual"),
+        ("txt_zh", "繁中 TXT", f"{stem}.zh_tw.txt", "txt", "translation"),
+        ("lrc_bilingual", "雙語 LRC", f"{stem}.bilingual.lrc", "lrc", "bilingual"),
+        ("lrc_zh", "繁中 LRC", f"{stem}.zh_tw.lrc", "lrc", "translation"),
+    ]
+
+
+_FORMAT_ORDER = {
+    "srt_bilingual": 0,
+    "srt_zh": 1,
+    "txt_bilingual": 2,
+    "txt_zh": 3,
+    "lrc_bilingual": 4,
+    "lrc_zh": 5,
+}
+
+
+def sort_primary_first(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(entries, key=lambda item: (_FORMAT_ORDER.get(item.get("key", ""), 99), item.get("key", "")))
 
 
 def write_bytes(path: Path, data: bytes) -> None:
@@ -84,7 +137,7 @@ async def export_document(job: JobRecord, doc: SubtitleDocument, cue_line_no: di
 
     try:
         job.stage = "export"
-        specs = build_export_specs(doc, job.safe_stem)
+        specs = build_export_specs(doc, job.safe_stem, primary_only=bool(store))
         commit_pairs: list[tuple[Path, Path]] = []
         outputs_meta: list[dict[str, Any]] = []
         file_map: dict[str, tuple[Path, str]] = {}
