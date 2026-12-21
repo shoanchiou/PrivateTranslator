@@ -8,14 +8,16 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from core import load_glossary
+from core import job_checkpoints, load_glossary
+from core.job_contract import load_document, make_event, seal_document
+from core.job_files import digest
 from core.asr import ASREngine
 from core.job_exports import export_document, safe_rmdir_if_empty, safe_unlink
 from core.job_models import ERROR_LOG_LIMIT, JobError, JobRecord
 from core.job_policy import check_policy, read_snapshot
 from core.media import MediaCancelledError, extract_and_transcribe_media
 from core.subtitles import SubtitleDocument, parse_document
-from core.translator import EndpointMismatchError, ModelSwitchError, Translator, TranslatorFatalError
+from core.translator import EndpointMismatchError, Translator
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,13 @@ class JobExecutor:
         self.translator = translator
         self._media_executor = media_executor
         self.store = None
+        self.lock = asyncio.Lock()
+
+    @staticmethod
+    def _stop(job):
+        if job._cancel_event.is_set() or job._shutdown_event.is_set() or job._pause_event.is_set():
+            raise MediaCancelledError("Job stopped")
+
 
     async def execute(self, job: JobRecord, input_path: Path) -> None:
         job_dir = Path(job.output_dir)
@@ -41,7 +50,9 @@ class JobExecutor:
             if self.store:
                 check_policy(self.cfg, self.translator, job)
                 await asyncio.to_thread(self.store.verify_input, job)
-            if job.kind == "media":
+            if self.store and job.document_sha256:
+                doc = await asyncio.to_thread(load_document, self.store, job)
+            elif job.kind == "media":
                 job.stage = "transcribe"
                 job.progress = 0.0
                 language = str(self.cfg.get("asr", {}).get("language", "ja"))
@@ -75,100 +86,20 @@ class JobExecutor:
                 job.stage = "parse"
                 job.progress = None
                 raw_bytes = await asyncio.to_thread(input_path.read_bytes)
+                if self.store and digest(raw_bytes) != job.input_sha256:
+                    raise JobError("INPUT_DAMAGED")
                 doc = await asyncio.to_thread(parse_document, raw_bytes, job.source_format, job.encoding)
                 job.detected_encoding = doc.detected_encoding
 
             if job._cancel_event.is_set() or job._shutdown_event.is_set() or job._pause_event.is_set():
                 raise MediaCancelledError("任務已取消")
 
-            # --- Stage 2: Cue-by-Cue Translation (shared Translator core) ---
-            job.stage = "translate"
-            job.current_item = 0
-            job.total_items = len(doc.cues)
-            job.total_chars = sum(len(c.text.replace("\r", "").replace("\n", "")) for c in doc.cues)
-            job.progress = 0.0
-            cue_line_no: dict[int, int] = {}
-            if doc.source_format == "txt" and doc.txt_lines:
-                cue_line_no = {cid: i for i, (_raw, cid) in enumerate(doc.txt_lines, start=1) if cid is not None}
-
-            if self.store:
-                glossary_snapshot = await asyncio.to_thread(read_snapshot, self.store, job)
-                check_policy(self.cfg, self.translator, job)
-            else:
-                glossary_snapshot = dict(load_glossary()) if job.use_glossary else {}
-            tr_cfg = self.cfg.get("translator", {})
-            turns = int(tr_cfg.get("quality_history_turns", 6)) if job.mode == "quality" else int(
-                tr_cfg.get("live_history_turns", 2)
-            )
-            history: deque[tuple[str, str]] = deque(maxlen=max(0, turns))
-
-            active_prof = self.translator.get_profile_for_mode(job.mode)
-            if job.expected_endpoint_sig is not None and active_prof.endpoint_signature() != job.expected_endpoint_sig:
-                raise EndpointMismatchError("模型端點已在排隊期間變更，已中止此任務以防資料送往非預期端點")
-            await self.translator.prepare_mode(job.mode)
-            if job.kind == "media":
-                job_source_lang = str(self.cfg.get("asr", {}).get("language", "ja")).strip().lower() or "ja"
-            else:
-                job_source_lang = "auto" if active_prof.prompt_style == "general" else "ja"
-
-            for idx, cue in enumerate(doc.cues, start=1):
-                if job._cancel_event.is_set() or job._shutdown_event.is_set() or job._pause_event.is_set():
-                    raise MediaCancelledError("任務已取消")
-
-                sub_lines = cue.text.split("\n")
-                translated_parts: list[str] = []
-                cue_errors: list[str] = []
-                cue_truncated = False
-
-                for sub in sub_lines:
-                    if job._cancel_event.is_set() or job._shutdown_event.is_set() or job._pause_event.is_set():
-                        raise MediaCancelledError("任務已取消")
-                    stripped = sub.strip()
-                    if not stripped:
-                        translated_parts.append("")
-                        continue
-                    if self.store:
-                        check_policy(self.cfg, self.translator, job)
-                        job_source_lang = job.policy["source_lang"]
-                    res = await self.translator.translate_line(
-                        src=stripped,
-                        mode=job.mode,
-                        history=history,
-                        glossary_snapshot=glossary_snapshot,
-                        use_glossary=job.use_glossary,
-                        source_lang=job_source_lang,
-                        **({"execution_policy": job.policy} if self.store else {}),
-                    )
-                    if res.truncated:
-                        cue_truncated = True
-                    if res.ok:
-                        translated_parts.append(res.zh_tw)
-                    else:
-                        # Single-cue recoverable error: preserve original text and keep translating remaining cues.
-                        translated_parts.append(sub)
-                        if res.error:
-                            cue_errors.append(res.error)
-
-                cue.translation = "\n".join(translated_parts)
-                cue.truncated = cue_truncated
-                if cue_truncated:
-                    job.truncated_cues += 1
-                    if not cue_errors:
-                        cue_errors.append("譯文遭長度截斷")
-                if cue_errors:
-                    cue.error = "; ".join(cue_errors)[:200]
-                    job.failed_cues += 1
-                    line_no = cue_line_no.get(cue.id, cue.id) if cue_line_no else cue.id
-                    if len(job.failed_line_numbers) < 100:
-                        job.failed_line_numbers.append(line_no)
-                    if len(job.errors) < ERROR_LOG_LIMIT:
-                        job.errors.append({"cue_id": cue.id, "line_number": line_no, "error": cue.error})
-
-                job.current_item = idx
-                job.progress = idx / max(1, job.total_items)
-
-            if job._cancel_event.is_set() or job._shutdown_event.is_set() or job._pause_event.is_set():
-                raise MediaCancelledError("任務已取消")
+            if self.store and not job.document_sha256:
+                job.document_sha256 = await asyncio.to_thread(seal_document, self.store, job, doc)
+                async with self.lock:
+                    await self.store.save(job)
+            cue_line_no = await self._translate(job, doc)
+            self._stop(job)
 
             # --- Stage 3: Atomic Export ---
             if self.store:
@@ -209,3 +140,79 @@ class JobExecutor:
                 if not committed:
                     safe_rmdir_if_empty(job_dir)
             job.finished_at = time.monotonic()
+
+    async def _translate(self, job, doc):
+        cue_line_no = {cid: i for i, (_, cid) in enumerate(doc.txt_lines or [], 1) if cid is not None}
+        job.stage = "retry" if job.run_kind == "retry_failed" else "translate"
+        job.total_items = len(doc.cues)
+        job.total_chars = sum(len(c.text.replace("\r", "").replace("\n", "")) for c in doc.cues)
+        job.failed_cues = job.truncated_cues = 0
+        job.failed_line_numbers = []
+        job.errors = []
+        if self.store:
+            terms = await asyncio.to_thread(read_snapshot, self.store, job)
+            results, targets = await self.store.call(job_checkpoints.restore, self.store, job, doc)
+            turns = job.policy["history_turns"]
+            language = job.policy["source_lang"]
+            check_policy(self.cfg, self.translator, job)
+        else:
+            terms = load_glossary() if job.use_glossary else {}
+            results, targets = {}, set()
+            turns = int(self.cfg.get("translator", {}).get(job.mode + "_history_turns", 6 if job.mode == "quality" else 2))
+            profile = self.translator.get_profile_for_mode(job.mode)
+            if job.expected_endpoint_sig and profile.endpoint_signature() != job.expected_endpoint_sig:
+                raise EndpointMismatchError("Provider changed")
+            language = (str(self.cfg.get("asr", {}).get("language", "ja")).strip().lower() or "ja"
+                        if job.kind == "media" else "auto" if profile.prompt_style == "general" else "ja")
+        history = deque(maxlen=max(0, turns))
+        prepared = False
+        for position, cue in enumerate(doc.cues, 1):
+            parts, errors = [], []
+            lines = cue.text.split("\n")
+            for i, sub in enumerate(lines):
+                self._stop(job)
+                key = (cue.id, i)
+                event = results.get(key)
+                if event is None or key in targets:
+                    if job.run_kind == "retry_failed" and (not event or event["outcome"] not in {"failed", "truncated"}):
+                        raise JobError("CHECKPOINT_INVALID")
+                    result = None
+                    if sub.strip():
+                        if not prepared:
+                            if self.store:
+                                check_policy(self.cfg, self.translator, job)
+                            await self.translator.prepare_mode(job.mode)
+                            prepared = True
+                        self._stop(job)
+                        if self.store:
+                            check_policy(self.cfg, self.translator, job)
+                        result = await self.translator.translate_line(
+                            src=sub.strip(), mode=job.mode, history=history.copy(), glossary_snapshot=terms,
+                            use_glossary=job.use_glossary, source_lang=language,
+                            **({"execution_policy": job.policy} if self.store else {}),
+                        )
+                    event = make_event(job, cue.id, i, sub, result, event["attempt"] + 1 if event else 1,
+                                       i == len(lines) - 1)
+                    if self.store:
+                        async with self.lock:
+                            await job_checkpoints.checkpoint(self.store, job, event, position - int(not event["cue_end"]))
+                if event["outcome"] == "ok" and event["zh_raw"]:
+                    history.append((sub.strip(), event["zh_raw"]))
+                parts.append(event["zh_tw"])
+                if event["truncated"]:
+                    cue.truncated = True
+                if event["error_code"]:
+                    errors.append(event["error_code"])
+            cue.translation = "\n".join(parts)
+            job.truncated_cues += int(cue.truncated)
+            if errors:
+                cue.error = "; ".join(errors)[:200]
+                job.failed_cues += 1
+                line_no = cue_line_no.get(cue.id, cue.id)
+                if len(job.failed_line_numbers) < 100:
+                    job.failed_line_numbers.append(line_no)
+                if len(job.errors) < ERROR_LOG_LIMIT:
+                    job.errors.append({"cue_id": cue.id, "line_number": line_no, "error": cue.error})
+            job.current_item = position
+            job.progress = position / max(1, job.total_items)
+        return cue_line_no

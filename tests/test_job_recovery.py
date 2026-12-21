@@ -132,3 +132,75 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(JobError, "REMOTE_CONFIRM_REQUIRED"):
             await self.manager.change(job.id, "resume")
         self.tr.translate_line.assert_not_awaited()
+
+    async def test_midcue_restart_restores_only_committed_raw_history(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold(src, **kwargs):
+            if src == "b":
+                entered.set()
+                await release.wait()
+            return translated(src)
+
+        self.tr.translate_line.side_effect = hold
+        job = await self.upload(b"1\n00:00:01,000 --> 00:00:02,000\na\nb\nc\n", filename="a.srt")
+        await asyncio.wait_for(entered.wait(), 5)
+        try:
+            await self.manager.change(job.id, "pause")
+        finally:
+            release.set()
+        await self.wait()
+        self.assertEqual((job.status, job.checkpoint_seq), ("paused", 2))
+        await self.manager.shutdown()
+        await self.start()
+        await self.manager.change(job.id, "resume")
+        await self.wait()
+        self.assertEqual([c.kwargs["src"] for c in self.tr.translate_line.await_args_list], ["a", "b", "c"])
+        self.assertEqual(list(self.tr.translate_line.await_args.kwargs["history"]), [("a", "raw-a"), ("b", "raw-b")])
+        self.assertEqual(self.manager.get_job(job.id)["preview"][0]["zh_tw"], "TW-a\nTW-b\nTW-c")
+
+    async def test_65_cues_repair_corrupt_jsonl_from_sqlite(self):
+        job = await self.upload(b"\n".join(str(i).encode() for i in range(65)))
+        await self.wait()
+        self.assertEqual(job.checkpoint_seq, 65)
+        path = self.manager.store.job_path(job.id, "checkpoints", "part-000001.jsonl")
+        expected = path.read_bytes()
+        self.assertEqual(len(expected.splitlines()), 64)
+        await self.manager.shutdown()
+        path.write_bytes(expected[:-10])
+        await self.start()
+        self.assertEqual(path.read_bytes(), expected)
+        self.assertEqual(self.tr.translate_line.await_count, 65)
+
+    async def test_failed_checkpoint_cannot_advance_history(self):
+        with patch("core.job_checkpoints.commit", side_effect=OSError("disk full")):
+            job = await self.upload()
+            await self.wait()
+        self.assertEqual((job.status, job.checkpoint_seq, job.current_item), ("failed", 0, 0))
+        await self.manager.change(job.id, "resume")
+        await self.wait()
+        self.assertEqual([c.kwargs["src"] for c in self.tr.translate_line.await_args_list], ["a", "a", "b"])
+        self.assertEqual(list(self.tr.translate_line.await_args_list[1].kwargs["history"]), [])
+
+    async def test_shutdown_waits_for_upload_failure_cleanup(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        save = self.manager._save
+
+        async def blocked(job, *args):
+            if job.status == "failed":
+                entered.set()
+                await release.wait()
+            await save(job, *args)
+
+        with patch.object(self.manager, "_save", side_effect=blocked):
+            task = asyncio.create_task(self.upload(b""))
+            await asyncio.wait_for(entered.wait(), 5)
+            shutdown = asyncio.create_task(self.manager.shutdown())
+            await asyncio.sleep(0)
+            self.assertFalse(shutdown.done())
+            release.set()
+            with self.assertRaises(ValueError):
+                await task
+            await asyncio.wait_for(shutdown, timeout=5)
+        await self.start()
+        self.assertEqual(self.manager.list_jobs()[0]["status"], "failed")

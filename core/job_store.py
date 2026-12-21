@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
+from core.job_checkpoints import repair_parts
 from core.job_files import JOB_ID, canonical, file_hash, safe_path
 from core.job_models import ACTIVE_STATUSES, TERMINAL_STATUSES, JobError, JobRecord
 
@@ -238,6 +239,7 @@ class JobStore:
                         job.error_code = "OUTPUT_DAMAGED"
                 if data != job.to_store_dict():
                     self._save(job.to_store_dict())
+                repair_parts(self, job)
                 result[jid] = job
             except (KeyError, ValueError, TypeError, AttributeError, OverflowError, JobError, OSError):
                 self.quarantined.add(jid)

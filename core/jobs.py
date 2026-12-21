@@ -101,6 +101,8 @@ class JobManager:
 
         self.store: JobStore | None = None
         self._control_lock = asyncio.Lock()
+        self._executor.lock = self._control_lock
+        self._inflight_uploads = 0
         self._uploads_done = asyncio.Event()
         self._uploads_done.set()
 
@@ -473,6 +475,7 @@ class JobManager:
         hasher = hashlib.sha256()
         self._ensure_job_session()
         self._uploading_ids.add(job_id)
+        self._inflight_uploads += 1
         self._uploads_done.clear()
         job: JobRecord | None = None
         fh = None
@@ -618,7 +621,8 @@ class JobManager:
                             job.error = job.error_code
                             await self._save(job)
             finally:
-                if not self._uploading_ids:
+                self._inflight_uploads -= 1
+                if not self._inflight_uploads:
                     self._uploads_done.set()
                 self._maybe_release_session()
 
@@ -668,23 +672,29 @@ class JobManager:
                 self._active_job_id = None
 
     async def shutdown(self) -> None:
-        async with self._control_lock:
-            self._shutting_down = True
-            for jid in self._uploading_ids:
-                self._signal_cancel(self._jobs[jid])
-            if self._active_job_id in self._jobs:
-                self._jobs[self._active_job_id]._shutdown_event.set()
-            pending = list(self._queue)
-            self._queue.clear()
-            for job, _ in pending:
-                job.transition("interrupted")
-                job.recoverable = True
-                await self._save(job)
-        await self._uploads_done.wait()
-        task = self._worker_task or self._active_task
-        if task:
-            await asyncio.shield(task)
-        self._maybe_release_session()
-        await asyncio.to_thread(self._media_executor.shutdown, wait=True, cancel_futures=True)
-        if self.store:
-            await self.store.close()
+        try:
+            async with self._control_lock:
+                self._shutting_down = True
+                for jid in self._uploading_ids:
+                    self._signal_cancel(self._jobs[jid])
+                if self._active_job_id in self._jobs:
+                    self._jobs[self._active_job_id]._shutdown_event.set()
+                pending = list(self._queue)
+                self._queue.clear()
+                for job, _ in pending:
+                    job.transition("interrupted")
+                    job.recoverable = True
+                    await self._save(job)
+        finally:
+            try:
+                await self._uploads_done.wait()
+                task = self._worker_task or self._active_task
+                if task:
+                    await asyncio.shield(task)
+            finally:
+                try:
+                    self._maybe_release_session()
+                    await asyncio.to_thread(self._media_executor.shutdown, wait=True, cancel_futures=True)
+                finally:
+                    if self.store and self.store.ready:
+                        await self.store.close()
