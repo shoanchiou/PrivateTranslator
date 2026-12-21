@@ -18,6 +18,15 @@ import httpx
 from opencc import OpenCC
 
 from core import GLOSSARY_PATH, load_glossary
+from core.prompts import (
+    _GALTRANSL_DEFAULT_OPTS,
+    _GALTRANSL_LOOP_RETRY_OPTS,
+    _GENERAL_DEFAULT_OPTS,
+    _GENERAL_LOOP_RETRY_OPTS,
+    _SAKURA_DEFAULT_OPTS,
+    _SAKURA_LOOP_RETRY_OPTS,
+    generation_options as _opts_for_style,
+)
 from core.providers import (
     DEFAULT_PROFILES,
     GALTRANSL_SYS,
@@ -80,46 +89,6 @@ _GPU_OOM_SPECIFIC_KEYWORDS = (
     "unable to allocate cuda",
     "vram",
 )
-
-_SAKURA_DEFAULT_OPTS: dict[str, Any] = {
-    "temperature": 0.1,
-    "top_p": 0.6,
-    "repeat_penalty": 1.12,
-    "repeat_last_n": 64,
-    "num_predict": 256,
-}
-_SAKURA_LOOP_RETRY_OPTS: dict[str, Any] = {
-    "temperature": 0.3,
-    "top_p": 0.85,
-    "repeat_penalty": 1.20,
-    "repeat_last_n": 64,
-    "num_predict": 256,
-}
-_GALTRANSL_DEFAULT_OPTS: dict[str, Any] = {
-    "temperature": 0.1,
-    "top_p": 0.8,
-    "repeat_penalty": 1.05,
-    "num_predict": 768,
-}
-_GALTRANSL_LOOP_RETRY_OPTS: dict[str, Any] = {
-    "temperature": 0.3,
-    "top_p": 0.85,
-    "repeat_penalty": 1.18,
-    "repeat_last_n": 64,
-    "num_predict": 768,
-}
-_GENERAL_DEFAULT_OPTS: dict[str, Any] = {
-    "temperature": 0.1,
-    "top_p": 0.8,
-    "repeat_penalty": 1.05,
-    "num_predict": 768,
-}
-_GENERAL_LOOP_RETRY_OPTS: dict[str, Any] = {
-    "temperature": 0.3,
-    "top_p": 0.85,
-    "repeat_penalty": 1.18,
-    "num_predict": 768,
-}
 
 MAX_TEXT_CHARS = 12000
 MAX_TEXT_LINES = 120
@@ -186,20 +155,6 @@ def _busy_message(mode: str | None) -> str:
     if mode == "job":
         return "檔案翻譯任務進行中，請等待完成或取消後再試"
     return "翻譯引擎忙碌中，請稍候再試"
-
-
-def _opts_for_style(style: str, is_live: bool, loop_retry: bool) -> dict[str, Any]:
-    if style == "galtransl":
-        base = dict(_GALTRANSL_LOOP_RETRY_OPTS if loop_retry else _GALTRANSL_DEFAULT_OPTS)
-        if is_live:
-            base["num_predict"] = min(base["num_predict"], 256)
-        return base
-    if style == "general":
-        base = dict(_GENERAL_LOOP_RETRY_OPTS if loop_retry else _GENERAL_DEFAULT_OPTS)
-        if is_live:
-            base["num_predict"] = min(base["num_predict"], 256)
-        return base
-    return dict(_SAKURA_LOOP_RETRY_OPTS if loop_retry else _SAKURA_DEFAULT_OPTS)
 
 
 def _is_fatal_ollama_error(exc: Exception) -> bool:
