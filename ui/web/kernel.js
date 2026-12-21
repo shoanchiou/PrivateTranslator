@@ -9,6 +9,7 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
   let wsTimer;
   let wsDelay = 1000;
   let adminToken = "";
+  let instance = "";
 
   function update(channel, state) {
     if (connection[channel] === state) return;
@@ -33,6 +34,7 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
       if (!response.ok) {
         const err = new Error(data?.detail || "HTTP " + response.status);
         err.status = response.status;
+        err.code = data?.code;
         throw err;
       }
       if (!data || typeof data !== "object") throw new Error("內核回應格式錯誤");
@@ -91,7 +93,13 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
   }
 
   const status = polling("/v1/live/status", 400, onStatus);
-  const health = polling("/health", 5000, onHealth);
+  const health = polling("/health", 5000, data => {
+    if (instance !== data.instance_id) {
+      instance = data.instance_id;
+      adminToken = "";
+    }
+    onHealth(data);
+  });
 
   async function control(action, body) {
     if (!active) throw new Error("尚未連線至本機內核");
@@ -238,6 +246,7 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
       if (!response.ok) {
         const err = new Error(data?.detail || "HTTP " + response.status);
         err.status = response.status;
+        err.code = data?.code;
         throw err;
       }
       if (!data || typeof data !== "object") throw new Error("內核回應格式錯誤");
@@ -258,7 +267,9 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
   }
 
   async function fetchProviders() {
+    const from = instance;
     const data = await requestJson("/v1/providers", { method: "GET", timeoutMs: 6000 });
+    if (from !== instance) throw new Error("內核已重新啟動，請重新整理引擎設定");
     if (typeof data.admin_token === "string" && data.admin_token) {
       adminToken = data.admin_token;
     }
@@ -307,14 +318,23 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
       const qs = new URLSearchParams(params);
       return requestBinary("/v1/jobs?" + qs.toString(), file, opts);
     },
-    listJobs: () => requestJson("/v1/jobs", { method: "GET", timeoutMs: 6000 }),
+    listJobs: ({ archived = false, cursor } = {}) => {
+      const qs = new URLSearchParams({ archived: String(archived) });
+      if (cursor) qs.set("cursor", cursor);
+      return requestJson("/v1/jobs?" + qs, { timeoutMs: 6000 });
+    },
+    jobByRequest: id => requestJson("/v1/jobs/by-request/" + encodeURIComponent(id)),
+    jobCompatibility: id => requestJson("/v1/jobs/" + encodeURIComponent(id) + "/compatibility", { timeoutMs: 120000 }),
+    changeJob: (id, action, body) => requestJson("/v1/jobs/" + encodeURIComponent(id) + "/" + action,
+      { method: "POST", body, timeoutMs: 120000 }),
     getJob: id => requestJson("/v1/jobs/" + encodeURIComponent(id), { method: "GET", timeoutMs: 6000 }),
     getJobItems: (id, { offset = 0, limit = 200 } = {}) => {
       const qs = new URLSearchParams({ offset: String(offset), limit: String(limit) });
       return requestJson("/v1/jobs/" + encodeURIComponent(id) + "/items?" + qs.toString(), { method: "GET", timeoutMs: 8000 });
     },
-    cancelJob: id => requestJson("/v1/jobs/" + encodeURIComponent(id) + "/cancel", { method: "POST", timeoutMs: 8000 }),
-    cancelAllJobs: () => requestJson("/v1/jobs/cancel-all", { method: "POST", timeoutMs: 8000 }),
+    cancelJob: (id, body) => requestJson("/v1/jobs/" + encodeURIComponent(id) + "/cancel", { method: "POST", body, timeoutMs: 8000 }),
+    cancelAllJobs: body => requestJson("/v1/jobs/cancel-all", { method: "POST", body, timeoutMs: 8000 }),
+    pauseAllJobs: body => requestJson("/v1/jobs/pause-all", { method: "POST", body, timeoutMs: 8000 }),
     openJobFolder: id => requestJson("/v1/jobs/" + encodeURIComponent(id) + "/open-folder", { method: "POST", timeoutMs: 6000 })
   };
 };

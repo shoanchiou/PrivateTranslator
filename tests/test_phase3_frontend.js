@@ -527,7 +527,9 @@ async function testP2RetryMergeAndP3_2_6_9() {
   console.log("PASS [P2+P3-2/6/9+GPU] cloud tags, single-key PUT, retry merge, persistent preview DOM, GPU offload label");
 }
 
-(async () => {
+module.exports = { makeHarness, flush, makeWinDir };
+
+if (require.main === module) (async () => {
   await testR3_1_SubfolderToctouAndGreekSigma();
   await testR3_2_StaleInstanceInvalidation();
   await testR3_3_TimeoutReconcileStatusClassification();

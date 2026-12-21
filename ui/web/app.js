@@ -867,7 +867,7 @@
   const TEXT_EXTS = new Set(["txt"]);
   const MAX_TEXT_BYTES = 20 * 1024 * 1024;
   const MAX_MEDIA_BYTES = 2 * 1024 * 1024 * 1024;
-  const ACTIVE_JOB_STATUSES = new Set(["uploading", "queued", "running", "cancelling"]);
+  const ACTIVE_JOB_STATUSES = new Set(["uploading", "queued", "running", "pausing", "cancelling"]);
 
   let pickedFile = null;
   let pickedFiles = [];
@@ -887,11 +887,19 @@
   let syncedOverlayPrefs = false;
   let lastInstanceId = "";
   let jobsFetchSeq = 0;
+  let jobGeneration = 0;
+  let showArchived = false;
+  let nextCursor = null;
+  const cursors = [null];
+  const pendingUploads = new WeakMap();
+  let uploadRemaining = null;
+  const isCurrentJob = (generation, data) => generation === jobGeneration && available() &&
+    (!data?.instance_id || data.instance_id === lastInstanceId);
   let jobsFetchInFlight = false;
   let overlayPrefsSeq = 0;
   let fileUploadProgressText = "";
   let fileSavingBatch = false;
-  const CONFIRMED_JOB_STATUSES = new Set(["queued", "running", "completed", "completed_with_errors"]);
+  const CONFIRMED_JOB_STATUSES = new Set(["queued", "running", "pausing", "paused", "interrupted", "completed", "completed_with_errors"]);
   const PENDING_UPLOAD_STATUSES = new Set(["uploading", "cancelling"]);
   const FAILED_JOB_STATUSES = new Set(["failed", "cancelled"]);
 
@@ -919,6 +927,21 @@
     return { files: out, skippedDup, droppedNew };
   }
   function invalidateJobRequests(resetOverlaySync = true) {
+    ++jobGeneration;
+    if (uploadRemaining) {
+      fileUploadAbort?.abort();
+      pickedFiles = _mergePickedFiles(uploadRemaining, pickedFiles).files;
+      pickedFile = pickedFiles[0] || null;
+      uploadRemaining = fileUploadAbort = null;
+      fileUploadProgressText = "";
+      fileUploading = false;
+      renderPickedFiles();
+    }
+    cursors.length = 1;
+    nextCursor = null;
+    showArchived = false;
+    expandedJobs.clear();
+    jobCardCache.clear();
     ++jobsFetchSeq;
     jobsFetchInFlight = false;
     recoveredJobs = false;
@@ -1221,6 +1244,7 @@
 
   // --- M3: Plan B 批次檔案排隊、雙格展開預覽卡片與自選資料夾下載 ---
   const STAGE_LABEL = {
+    retry: "重試失敗句…",
     upload: "上傳檔案中…",
     queued: "排隊等待中…",
     parse: "解析字幕／文字中…",
@@ -1229,6 +1253,10 @@
     export: "匯出成品中…"
   };
   const STATUS_LABEL = {
+    pausing: "暫停中",
+    paused: "已暫停",
+    interrupted: "等待繼續",
+    legacy: "舊版成品",
     uploading: "上傳中",
     queued: "排隊中",
     running: "處理中",
@@ -1400,13 +1428,20 @@
       $("fileCancelAll").hidden = !showCancelAll;
       $("fileCancelAll").disabled = !showCancelAll;
     }
+    $("filePauseAll").hidden = !jobsList.some(j => j.can_pause);
+    $("fileHistory").setAttribute("aria-pressed", String(showArchived));
+    $("fileHistory").textContent = showArchived ? "返回任務" : "已封存";
+    $("filePages").hidden = !nextCursor && cursors.length === 1;
+    $("filePrev").disabled = cursors.length === 1;
+    $("fileNext").disabled = !nextCursor;
+    write("filePageLabel", "第 " + cursors.length + " 頁");
     if ($("fileSaveAllDir")) {
       const totalOutputs = jobsList.reduce((acc, j) => acc + ((j.outputs || []).length), 0);
       const showSaveAll = totalOutputs > 0 || fileSavingBatch;
       $("fileSaveAllDir").hidden = !showSaveAll;
       $("fileSaveAllDir").disabled = !showSaveAll || fileSavingBatch;
       if (fileSavingBatch) $("fileSaveAllDir").textContent = "儲存中…";
-      else if (totalOutputs > 0) $("fileSaveAllDir").textContent = `儲存全部成品（${totalOutputs}）`;
+      else if (totalOutputs > 0) $("fileSaveAllDir").textContent = `儲存本頁成品（${totalOutputs}）`;
     }
   }
 
@@ -1453,6 +1488,7 @@
   }
 
   async function _loadCardItems(job, limit = 50) {
+    const generation = jobGeneration;
     let st = expandedJobs.get(job.id);
     if (!st) {
       st = { open: true, items: [], total: job.total_items || 0, loading: false, unit: job.unit_label || "句", kind: job.kind || "" };
@@ -1460,9 +1496,12 @@
     }
     if (st.loading) return;
     st.loading = true;
+    st.revision = job.result_revision;
     renderJobGrid();
     try {
       const res = await kernel.getJobItems(job.id, { offset: st.items.length, limit });
+      if (!isCurrentJob(generation, res) || expandedJobs.get(job.id) !== st ||
+          (job.result_revision != null && res.result_revision !== job.result_revision)) return;
       const seen = new Set(st.items.map(x => x.id));
       for (const it of res.items || []) {
         if (!seen.has(it.id)) {
@@ -1473,10 +1512,10 @@
       if (typeof res.total === "number") st.total = Math.max(st.items.length, res.total);
       if (res.unit_label) st.unit = res.unit_label;
     } catch (err) {
-      showFileError("載入預覽失敗：" + err.message);
+      if (isCurrentJob(generation) && expandedJobs.get(job.id) === st) showFileError("載入預覽失敗：" + err.message);
     } finally {
       st.loading = false;
-      renderJobGrid();
+      if (isCurrentJob(generation) && expandedJobs.get(job.id) === st) renderJobGrid();
     }
   }
 
@@ -1489,7 +1528,7 @@
     st.open = !st.open;
     st.kind = job.kind || st.kind;
     st.unit = job.unit_label || st.unit;
-    if (st.open && !st.items.length && (job.status === "completed" || job.status === "completed_with_errors")) {
+    if (st.open && !st.items.length && (job.published_version || job.status === "completed" || job.status === "completed_with_errors")) {
       _loadCardItems(job, 50);
     } else {
       renderJobGrid();
@@ -1543,6 +1582,17 @@
     openDirBtn.style.height = "28px";
     openDirBtn.style.fontSize = "12px";
     leftBtns.append(chevBtn, openDirBtn);
+    const actionBtns = {};
+    for (const [action, label] of Object.entries({
+      pause: "暫停", resume: "繼續", "retry-failed": "僅重試失敗", archive: "封存", restore: "復原"
+    })) {
+      const button = element("button", label);
+      button.type = "button";
+      button.className = "outline job-action";
+      button.dataset.action = action;
+      actionBtns[action] = button;
+      leftBtns.append(button);
+    }
 
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
@@ -1565,10 +1615,66 @@
     card.append(head, track, metaEl, dlRow, actions, pBox);
     return {
       card, title, badge, track, fill, metaEl, dlRow,
-      chevBtn, chevLabel, openDirBtn, cancelBtn,
+      chevBtn, chevLabel, openDirBtn, cancelBtn, actionBtns,
       pBox, pMeta, pTableSlot, pMoreBtn,
       outputsSig: "", itemsSig: "", job: null
     };
+  }
+
+  const jobMessages = {
+    CONFIG_MISMATCH: "請切回原任務的模型、來源語言與翻譯設定。",
+    ENDPOINT_MISMATCH: "請切回原任務的模型端點。",
+    STALE_INSTANCE: "內核已重新啟動，請重新確認任務。",
+    REVISION_CONFLICT: "任務狀態已更新，請重新確認。",
+    CHECKPOINT_INVALID: "任務記錄損毀，請確認本機備份。",
+    INPUT_DAMAGED: "原始檔遺失或已變更，請重新建立任務。",
+    QUEUE_FULL: "佇列已滿，請稍後再試。"
+  };
+
+  async function changeJob(rec, action) {
+    if (rec.pending) return;
+    const job = rec.job;
+    const generation = jobGeneration;
+    const body = { expected_instance_id: lastInstanceId, expected_revision: job.revision };
+    rec.pending = true;
+    renderJobGrid();
+    try {
+      if (action === "resume" || action === "retry-failed") {
+        const report = await kernel.jobCompatibility(job.id);
+        if (!isCurrentJob(generation, report) || rec !== jobCardCache.get(job.id)) return;
+        if (!report.compatible) {
+          showFileError(report.blocking_codes.map(code => jobMessages[code] || code).join(" "));
+          return;
+        }
+        const needs = report.required_confirmations || [];
+        if (needs.includes("use_original_glossary")) {
+          if (!window.confirm("術語表已變更。要沿用這筆任務建立時的術語表嗎？")) return;
+          body.use_original_glossary = true;
+        }
+        if (job.requires_remote_confirmation || needs.includes("confirm_remote")) {
+          if (!window.confirm("繼續後將傳送尚待翻譯的內容至原遠端引擎。\n" + job.expected_endpoint_sig + "\n確定繼續嗎？")) return;
+          body.confirm_remote = true;
+        }
+        body.expected_endpoint_sig = job.expected_endpoint_sig;
+      }
+      if (!isCurrentJob(generation) || rec !== jobCardCache.get(job.id)) return;
+      const result = action === "cancel" ? await kernel.cancelJob(job.id, body) : await kernel.changeJob(job.id, action, body);
+      if (!isCurrentJob(generation, result)) return;
+      showFileError("");
+      if (action === "resume" || action === "retry-failed") {
+        showArchived = false;
+        cursors.length = 1;
+      }
+      await refreshJobsNow();
+    } catch (err) {
+      if (isCurrentJob(generation)) {
+        showFileError(jobMessages[err.code] || err.message);
+        await refreshJobsNow();
+      }
+    } finally {
+      rec.pending = false;
+      if (isCurrentJob(generation)) renderJobGrid();
+    }
   }
 
   function _updateJobCardRecord(rec, job) {
@@ -1613,7 +1719,7 @@
     if (rec.metaEl.textContent !== nextMeta) rec.metaEl.textContent = nextMeta;
 
     const outputs = job.outputs || [];
-    const nextOutputsSig = outputs.map(o => `${o.filename}|${o.url}|${o.label}`).join(";");
+    const nextOutputsSig = job.published_version + "|" + outputs.map(o => `${o.filename}|${o.url}|${o.label}|${o.sha256}`).join(";");
     rec.dlRow.hidden = !outputs.length;
     if (rec.outputsSig !== nextOutputsSig) {
       rec.outputsSig = nextOutputsSig;
@@ -1627,10 +1733,10 @@
       }));
     }
 
-    const canPreview = job.status === "completed" || job.status === "completed_with_errors";
+    const canPreview = !!job.published_version || job.status === "completed" || job.status === "completed_with_errors";
     rec.chevBtn.hidden = !canPreview;
-    rec.openDirBtn.hidden = !canPreview;
-    if (canPreview) {
+    rec.openDirBtn.hidden = !(job.can_open_folder ?? canPreview);
+    if (canPreview || job.can_open_folder) {
       rec.chevBtn.setAttribute("aria-expanded", String(isOpen));
       rec.chevLabel.textContent = isOpen ? "收合預覽" : "展開預覽";
       rec.chevBtn.onclick = () => _toggleCardExpand(rec.job);
@@ -1640,17 +1746,17 @@
       };
     }
 
-    const showCancel = isActive && !!job.id;
+    for (const [action, button] of Object.entries(rec.actionBtns)) {
+      button.hidden = !job["can_" + action.replace("-", "_")];
+      button.disabled = !!rec.pending;
+      button.onclick = () => changeJob(rec, action);
+    }
+    const showCancel = (job.can_cancel ?? isActive) && !!job.id;
     rec.cancelBtn.hidden = !showCancel;
     if (showCancel) {
       rec.cancelBtn.textContent = job.status === "cancelling" ? "清理中…" : "取消";
-      rec.cancelBtn.disabled = job.status === "cancelling";
-      rec.cancelBtn.onclick = async () => {
-        try {
-          await kernel.cancelJob(rec.job.id);
-          await refreshJobsNow();
-        } catch (err) { showFileError("取消失敗：" + err.message); }
-      };
+      rec.cancelBtn.disabled = job.status === "cancelling" || !!rec.pending;
+      rec.cancelBtn.onclick = () => changeJob(rec, "cancel");
     }
 
     rec.pBox.hidden = !(isOpen && exp);
@@ -1658,7 +1764,7 @@
       if (exp.items.length) {
         const nextPMeta = `預覽譯文（已載入 ${exp.items.length} / ${exp.total || exp.items.length} ${exp.unit}）`;
         if (rec.pMeta.textContent !== nextPMeta) rec.pMeta.textContent = nextPMeta;
-        const nextItemsSig = `${exp.kind}:${exp.items.length}:${exp.items[exp.items.length - 1]?.id ?? ""}`;
+        const nextItemsSig = `${job.result_revision}:${exp.kind}:${exp.items.length}:${exp.items[exp.items.length - 1]?.id ?? ""}`;
         if (rec.itemsSig !== nextItemsSig) {
           rec.itemsSig = nextItemsSig;
           rec.pTableSlot.replaceChildren(_buildPreviewTableEl(exp.items, exp.kind));
@@ -1751,15 +1857,27 @@
       return;
     }
     const seq = ++jobsFetchSeq;
+    const generation = jobGeneration;
     const reqInstanceId = lastInstanceId;
     jobsFetchInFlight = true;
     try {
-      const data = await kernel.listJobs();
+      const data = await kernel.listJobs({ archived: showArchived, cursor: cursors[cursors.length - 1] });
+      if (!isCurrentJob(generation, data)) return;
       if (seq !== jobsFetchSeq || !available() || (reqInstanceId && lastInstanceId && reqInstanceId !== lastInstanceId)) return;
       recoveredJobs = true;
+      nextCursor = data.next_cursor || null;
       jobsList = Array.isArray(data.jobs) ? data.jobs : [];
+      const reload = [];
+      for (const job of jobsList) {
+        const st = expandedJobs.get(job.id);
+        if (st && st.revision !== job.result_revision) {
+          expandedJobs.delete(job.id);
+          if (st.open && job.published_version) reload.push(job);
+        }
+      }
       activeJob = jobsList.find(j => ACTIVE_JOB_STATUSES.has(j.status)) || null;
       renderJobGrid();
+      for (const job of reload) _loadCardItems(job);
       if (_hasActiveServerJobs()) {
         scheduleJobsPoll();
       } else {
@@ -1778,6 +1896,7 @@
   }
 
   function scheduleJobsPoll() {
+    const generation = jobGeneration;
     clearTimeout(jobPollTimer);
     jobPollTimer = setTimeout(async () => {
       if (file || !available()) {
@@ -1786,6 +1905,7 @@
       }
       const prevActive = new Set(jobsList.filter(j => ACTIVE_JOB_STATUSES.has(j.status)).map(j => j.id));
       await refreshJobsNow();
+      if (!isCurrentJob(generation)) return;
       const finished = jobsList.filter(j => prevActive.has(j.id) && (j.status === "completed" || j.status === "completed_with_errors"));
       if (finished.length === 1) {
         toast(`完成：${finished[0].filename}`);
@@ -1842,14 +1962,21 @@
   };
 
   async function _reconcileTimedOutUpload(reqId) {
+    const generation = jobGeneration;
     let lastMatched = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const check = await kernel.listJobs();
-        const matched = (check.jobs || []).find(j => j.client_request_id === reqId) || null;
+        let matched;
+        if (kernel.jobByRequest) {
+          matched = await kernel.jobByRequest(reqId);
+        } else {
+          const check = await kernel.listJobs();
+          matched = (check.jobs || []).find(j => j.client_request_id === reqId);
+        }
+        if (!isCurrentJob(generation, matched)) return { outcome: "stale" };
         if (!matched) return { outcome: "unconfirmed", job: null };
         lastMatched = matched;
-        if (CONFIRMED_JOB_STATUSES.has(matched.status)) {
+        if (CONFIRMED_JOB_STATUSES.has(matched.status) || (matched.status === "failed" && matched.can_resume)) {
           return { outcome: "confirmed", job: matched };
         }
         if (FAILED_JOB_STATUSES.has(matched.status)) {
@@ -1860,7 +1987,12 @@
           continue;
         }
         return { outcome: "unconfirmed", job: matched };
-      } catch {
+      } catch (err) {
+        if (err.status === 404 && attempt < 2 && isCurrentJob(generation)) {
+          await new Promise(resolve => setTimeout(resolve, 400));
+          continue;
+        }
+        if (err.status === 404) return { outcome: "missing" };
         return { outcome: "unconfirmed", job: lastMatched };
       }
     }
@@ -1891,6 +2023,10 @@
     }
     const batch = pickedFiles.slice();
     const remaining = batch.slice();
+    const generation = jobGeneration;
+    uploadRemaining = remaining;
+    showArchived = false;
+    cursors.length = 1;
     pickedFiles = [];
     pickedFile = null;
     fileUploading = true;
@@ -1903,9 +2039,24 @@
     let queuedOk = 0;
     try {
       for (let idx = 0; idx < batch.length; idx++) {
+        if (!isCurrentJob(generation)) return;
         const f = batch[idx];
         if (fileUploadAbort.signal.aborted) break;
-        const reqId = (crypto?.randomUUID ? crypto.randomUUID().replace(/-/g, "").slice(0, 16) : String(Date.now()) + Math.random().toString(16).slice(2, 8));
+        if (pendingUploads.has(f)) {
+          const previous = await _reconcileTimedOutUpload(pendingUploads.get(f));
+          if (!isCurrentJob(generation)) return;
+          if (previous.outcome === "confirmed") {
+            pendingUploads.delete(f);
+            remaining.splice(remaining.indexOf(f), 1);
+            queuedOk++;
+            continue;
+          }
+          if (!["failed", "missing"].includes(previous.outcome)) {
+            errs.push(f.name + "：上次提交狀態尚未確認，未重新上傳。");
+            continue;
+          }
+        }
+        const reqId = crypto?.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2);
         fileUploadProgressText = `上傳中 ${queuedOk} / ${batch.length}…`;
         write("fileStatusHint", `正在上傳第 ${idx + 1} / ${batch.length} 個檔案：${f.name}（已提交 ${queuedOk} / ${batch.length}，請勿關閉主視窗）`);
         syncFileAvailability();
@@ -1917,18 +2068,25 @@
             use_glossary: batchSettings.use_glossary,
             encoding: batchSettings.encoding,
             client_request_id: reqId,
+            expected_instance_id: lastInstanceId,
             expected_endpoint_sig: expectedSig
           };
-          await kernel.uploadJob(f, params, { signal: fileUploadAbort.signal });
+          pendingUploads.set(f, reqId);
+          const response = await kernel.uploadJob(f, params, { signal: fileUploadAbort.signal });
+          if (!isCurrentJob(generation, response)) return;
+          pendingUploads.delete(f);
           const rIdx = remaining.indexOf(f);
           if (rIdx >= 0) remaining.splice(rIdx, 1);
           queuedOk++;
           await refreshJobsNow();
         } catch (err) {
+          if (!isCurrentJob(generation)) return;
           if (err.aborted) break;
           if (err.timedOut && typeof kernel.listJobs === "function") {
             const rec = await _reconcileTimedOutUpload(reqId);
+            if (!isCurrentJob(generation)) return;
             if (rec.outcome === "confirmed") {
+              pendingUploads.delete(f);
               const rIdx = remaining.indexOf(f);
               if (rIdx >= 0) remaining.splice(rIdx, 1);
               queuedOk++;
@@ -1936,6 +2094,7 @@
               continue;
             }
             if (rec.outcome === "failed") {
+              pendingUploads.delete(f);
               const label = rec.job?.status === "cancelled" ? "已取消" : "失敗";
               const detail = rec.job?.error ? `（${rec.job.error}）` : "";
               errs.push(`${f.name}：上傳${label}${detail}，已保留供重試`);
@@ -1944,7 +2103,8 @@
             errs.push(`${f.name}：上傳逾時且伺服器狀態未確認，請先確認任務清單避免重複提交`);
             continue;
           }
-          if (err.status === 409 && /其他視窗變更/.test(err.message || "")) {
+          if (err.status || !kernel.jobByRequest) pendingUploads.delete(f);
+          if (err.code === "STALE_INSTANCE" || err.code === "ENDPOINT_MISMATCH" || (err.status === 409 && /其他視窗變更/.test(err.message || ""))) {
             kernel.retry();
             errs.push(`${f.name}：${err.message}`);
             break;
@@ -1958,6 +2118,8 @@
       }
       if (errs.length) showFileError(errs.join("　"));
     } finally {
+      if (generation !== jobGeneration) return;
+      uploadRemaining = null;
       fileUploading = false;
       fileUploadProgressText = "";
       fileUploadAbort = null;
@@ -1982,15 +2144,40 @@
     }
   };
 
+  $("fileHistory").onclick = () => {
+    showArchived = !showArchived;
+    cursors.length = 1;
+    return refreshJobsNow();
+  };
+  $("filePrev").onclick = () => {
+    if (cursors.length > 1) cursors.pop();
+    return refreshJobsNow();
+  };
+  $("fileNext").onclick = () => {
+    if (nextCursor) cursors.push(nextCursor);
+    nextCursor = null;
+    return refreshJobsNow();
+  };
+  $("filePauseAll").onclick = async () => {
+    const generation = jobGeneration;
+    try {
+      const data = await kernel.pauseAllJobs({ expected_instance_id: lastInstanceId });
+      if (isCurrentJob(generation, data)) await refreshJobsNow();
+    } catch (err) {
+      if (isCurrentJob(generation)) showFileError("全部暫停失敗：" + err.message);
+    }
+  };
   if ($("fileCancelAll")) {
     $("fileCancelAll").onclick = async () => {
+      const generation = jobGeneration;
       if (fileUploading && fileUploadAbort) fileUploadAbort.abort();
       try {
-        await kernel.cancelAllJobs();
+        const response = await kernel.cancelAllJobs({ expected_instance_id: lastInstanceId });
+        if (!isCurrentJob(generation, response)) return;
         toast("已取消全部排隊與進行中的任務");
         await refreshJobsNow();
       } catch (err) {
-        showFileError("全部取消失敗：" + err.message);
+        if (isCurrentJob(generation)) showFileError("全部取消失敗：" + err.message);
       }
     };
   }
@@ -1998,9 +2185,15 @@
   if ($("fileSaveAllDir")) {
     $("fileSaveAllDir").onclick = async () => {
       if (fileSavingBatch) return;
+      const generation = jobGeneration;
       const allOuts = [];
       for (const job of jobsList) {
-        for (const out of job.outputs || []) allOuts.push(out);
+        for (const out of job.outputs || []) {
+          const version = job.published_version;
+          const url = version ? "/v1/jobs/" + encodeURIComponent(job.id) + "/download/" +
+            encodeURIComponent(out.key) + "?version=" + version : out.url;
+          allOuts.push(Object.freeze({ ...out, jobId: job.id, version, url }));
+        }
       }
       if (!allOuts.length) return;
       if (typeof window.showDirectoryPicker !== "function") {
@@ -2049,6 +2242,10 @@
         let savedCount = 0;
         const errors = [];
         for (const out of allOuts) {
+          if (!isCurrentJob(generation)) {
+            showFileError("內核已重新啟動，已停止寫入。請重新匯出。");
+            return;
+          }
           const rawName = out.filename || "output.txt";
           let w = null;
           let finalName = rawName;
@@ -2057,10 +2254,13 @@
             const resp = await fetch(out.url, { cache: "no-store", mode: "same-origin" });
             if (!resp.ok) throw new Error("HTTP " + resp.status);
             const blob = await resp.blob();
+            if (!isCurrentJob(generation)) throw new Error("內核已重新啟動，請重新匯出。");
             const alloc = await _allocateUniqueFileHandle(targetDir, rawName, usedLower);
             finalName = alloc.name;
             w = await alloc.handle.createWritable();
+            if (!isCurrentJob(generation)) throw new Error("內核已重新啟動，請重新匯出。");
             await w.write(blob);
+            if (!isCurrentJob(generation)) throw new Error("內核已重新啟動，請重新匯出。");
             await w.close();
             savedCount++;
           } catch (err) {
@@ -2178,7 +2378,8 @@
       const serverHasJob = !!(snapshot?.job && ACTIVE_JOB_STATUSES.has(snapshot.job.status)) || snapshot?.translator?.busy_mode === "job";
       const localHasJob = _hasActiveServerJobs() || !!(activeJob && ACTIVE_JOB_STATUSES.has(activeJob.status));
       const idMismatch = Boolean(snapshot?.job?.id && activeJob?.id && snapshot.job.id !== activeJob.id);
-      if ((!recoveredJobs || serverHasJob !== localHasJob || idMismatch) && !jobsFetchInFlight) {
+      const firstPage = !showArchived && cursors.length === 1;
+      if ((!recoveredJobs || (firstPage && (serverHasJob !== localHasJob || idMismatch))) && !jobsFetchInFlight) {
         maybeRecoverActiveJob(true);
       } else if (!syncedOverlayPrefs) {
         maybeSyncOverlayPrefs();

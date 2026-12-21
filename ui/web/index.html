@@ -324,6 +324,9 @@ details.adv-box dl { margin:0; font-size:13px }
 .job-badge[data-status=completed] { background:#ecfdf5; color:#065f46 }
 .job-badge[data-status=completed_with_errors] { background:#fff7ed; color:#c2410c }
 .job-badge[data-status=failed] { background:#fef2f2; color:#991b1b }
+.job-badge:is([data-status=paused],[data-status=interrupted],[data-status=pausing]) { background:#fff4d6; color:#854d0e }
+.job-card-actions .row { flex-wrap:wrap }
+.job-action { min-height:28px; height:28px; font-size:12px; padding:0 9px }
 .job-dl-row { display:flex; flex-wrap:wrap; gap:6px; align-items:center }
 .job-dl-btn {
   min-height:28px; height:28px; padding:0 9px; font-size:12px; font-weight:600;
@@ -651,11 +654,18 @@ details.adv-box dl { margin:0; font-size:13px }
             <button id="fileCols1" class="seg-btn" type="button" aria-pressed="false">1 格</button>
             <button id="fileCols2" class="seg-btn" type="button" aria-pressed="true">2 格</button>
           </div>
-          <button id="fileSaveAllDir" class="outline" type="button" style="min-height:30px;height:30px;font-size:12px" hidden>全部存到資料夾…</button>
+          <button id="fileSaveAllDir" class="outline" type="button" style="min-height:30px;height:30px;font-size:12px" hidden>儲存本頁成品</button>
+          <button id="fileHistory" class="outline job-action" type="button" aria-pressed="false">已封存</button>
+          <button id="filePauseAll" class="outline job-action" type="button" hidden>全部暫停</button>
           <button id="fileCancelAll" class="outline" type="button" style="min-height:30px;height:30px;font-size:12px" hidden>全部取消</button>
         </div>
       </div>
       <div id="fileJobGrid" class="job-grid cols-2" hidden></div>
+      <div id="filePages" class="row" style="justify-content:center;gap:10px" hidden>
+        <button id="filePrev" type="button" class="outline job-action">上一頁</button>
+        <span id="filePageLabel" class="tr-meta"></span>
+        <button id="fileNext" type="button" class="outline job-action">下一頁</button>
+      </div>
       <div id="fileProgressBox" hidden>
         <div class="row spread" style="margin-bottom:6px;font-size:13px">
           <span id="fileStageText">準備中…</span>
