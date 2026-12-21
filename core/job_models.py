@@ -29,7 +29,8 @@ class ServiceShuttingDownError(RuntimeError):
 
 class JobError(RuntimeError):
     def __init__(self, code: str, detail: str = "", status: int = 409):
-        super().__init__(detail or code)
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.detail = detail or code
         self.code = code
         self.status = status
 

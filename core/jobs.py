@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import os
 import re
 import shutil
 import time
@@ -24,7 +26,11 @@ from core.job_exports import (
     safe_unlink,
     write_bytes,
 )
+from core.job_files import RESERVED, canonical, digest, replace
+from core.job_policy import check_policy, glossary, make_policy, read_snapshot, snapshot
+from core.job_store import JobStore
 from core.job_models import (
+    JobError,
     ACTIVE_STATUSES,
     ERROR_LOG_LIMIT,
     PREVIEW_LIMIT,
@@ -58,6 +64,8 @@ def _sanitize_stem(filename: str) -> str:
     base = Path(filename.replace("\\", "/")).name
     stem = Path(base).stem.strip().strip(".")
     stem = _SAFE_STEM_RE.sub("_", stem)[:80].strip(" _.")
+    if RESERVED.match(stem):
+        stem = "_" + stem
     return stem or "output"
 
 
@@ -91,6 +99,23 @@ class JobManager:
         self._media_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media-job")
         self._executor = JobExecutor(cfg, asr, translator, self._media_executor)
 
+        self.store: JobStore | None = None
+        self._control_lock = asyncio.Lock()
+        self._uploads_done = asyncio.Event()
+        self._uploads_done.set()
+
+    async def initialize(self) -> None:
+        """Enable persistence at service startup before any work is accepted."""
+        if self.store or self._jobs:
+            raise RuntimeError("Manager already in use")
+        store = JobStore(self.output_root)
+        self._jobs = await store.initialize()
+        self.store = self._executor.store = store
+
+    async def _save(self, job, publish=False):
+        if self.store:
+            await self.store.save(job, publish)
+
     def _ensure_job_session(self) -> str:
         if self._session_token is None:
             self._session_token = self.translator.acquire_session("job")
@@ -108,7 +133,7 @@ class JobManager:
             self.translator.release_session(token)
 
     def _trim_history(self) -> None:
-        if len(self._jobs) <= MAX_JOBS_MEMORY:
+        if self.store or len(self._jobs) <= MAX_JOBS_MEMORY:
             return
         # Evict oldest finished jobs from memory only; never delete user files on disk.
         finished_ids = [
@@ -148,7 +173,7 @@ class JobManager:
         }
 
     def list_jobs(self) -> list[dict[str, Any]]:
-        recs = sorted(self._jobs.values(), key=lambda r: r.created_at, reverse=True)[:MAX_JOBS_MEMORY]
+        recs = sorted(self._jobs.values(), key=lambda r: r.created_at_ms, reverse=True)[:MAX_JOBS_MEMORY]
         return [r.to_summary() for r in recs]
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
@@ -195,9 +220,12 @@ class JobManager:
                 pass
 
     def _cleanup_queued_record(self, rec: JobRecord, input_path: Path) -> None:
-        self._safe_unlink(input_path)
-        self._safe_rmdir_if_empty(Path(rec.output_dir))
-        rec.status = "cancelled"
+        if rec.status in TERMINAL_STATUSES:
+            return
+        if not self.store:
+            self._safe_unlink(input_path)
+            self._safe_rmdir_if_empty(Path(rec.output_dir))
+        rec.transition("cancelled")
         rec.error = None
         rec.finished_at = time.monotonic()
 
@@ -205,7 +233,10 @@ class JobManager:
         rec = self._jobs.get(job_id)
         if rec is None:
             return None
-        if rec.status in TERMINAL_STATUSES:
+        if rec.status in TERMINAL_STATUSES or rec._publishing:
+            return rec.to_dict()
+        if rec.status in ("paused", "interrupted"):
+            rec.transition("cancelled")
             return rec.to_dict()
         if rec.status == "queued":
             remaining: deque[tuple[JobRecord, Path]] = deque()
@@ -220,13 +251,13 @@ class JobManager:
             if removed_path is not None:
                 self._cleanup_queued_record(rec, removed_path)
             else:
-                rec.status = "cancelled"
+                rec.transition("cancelled")
                 rec.error = None
                 rec.finished_at = time.monotonic()
             self._maybe_release_session()
             return rec.to_dict()
         self._signal_cancel(rec)
-        rec.status = "cancelling"
+        rec.transition("cancelling")
         # Do NOT release the translator session token here; _run_worker finally releases after full cleanup.
         return rec.to_dict()
 
@@ -241,13 +272,13 @@ class JobManager:
             rec = self._jobs.get(jid)
             if rec is not None and rec.status not in TERMINAL_STATUSES:
                 self._signal_cancel(rec)
-                rec.status = "cancelling"
+                rec.transition("cancelling")
                 cancelled_ids.append(jid)
         if self._active_job_id is not None:
             rec = self._jobs.get(self._active_job_id)
             if rec is not None and rec.status not in TERMINAL_STATUSES:
                 self._signal_cancel(rec)
-                rec.status = "cancelling"
+                rec.transition("cancelling")
                 if rec.id not in cancelled_ids:
                     cancelled_ids.append(rec.id)
         self._maybe_release_session()
@@ -274,6 +305,100 @@ class JobManager:
     _safe_unlink = staticmethod(safe_unlink)
     _safe_rmdir_if_empty = staticmethod(safe_rmdir_if_empty)
 
+    async def change(self, jid, action, *, revision=None, expected_endpoint_sig=None,
+                     confirm_remote=False, use_original_glossary=False):
+        async with self._control_lock:
+            job = self._jobs.get(jid)
+            if not job:
+                raise JobError("JOB_NOT_FOUND", status=404)
+            if self._shutting_down:
+                raise ServiceShuttingDownError()
+            if job._publishing or job.delete_pending or job.status == "legacy":
+                raise JobError("INVALID_JOB_STATE")
+            if revision is not None and revision != job.revision:
+                raise JobError("REVISION_CONFLICT")
+            if action == "cancel":
+                self.cancel_job(jid)
+            elif action == "pause":
+                if job.status == "queued":
+                    self._queue = deque(pair for pair in self._queue if pair[0] is not job)
+                    job.transition("paused")
+                    self._maybe_release_session()
+                elif job.status == "running":
+                    job._pause_event.set()
+                    job.transition("pausing")
+                elif job.status not in {"paused", "pausing"}:
+                    raise JobError("INVALID_JOB_STATE")
+            elif action == "resume":
+                if (not self.store or job.archived or job.status not in ("paused", "interrupted", "failed")
+                        or (job.status != "paused" and not job.recoverable)):
+                    raise JobError("INVALID_JOB_STATE")
+                self._require_capacity()
+                # Validate on the disk thread before acquiring the shared translator.
+                path = await asyncio.to_thread(self.store.verify_input, job)
+                await asyncio.to_thread(read_snapshot, self.store, job)
+                if job.use_glossary and not use_original_glossary:
+                    current = await asyncio.to_thread(glossary, True)
+                    if digest(canonical(current)) != job.policy["glossary"]:
+                        raise JobError("GLOSSARY_CONFIRM_REQUIRED")
+                check_policy(self.cfg, self.translator, job)
+                if expected_endpoint_sig and expected_endpoint_sig != job.expected_endpoint_sig:
+                    raise JobError("ENDPOINT_MISMATCH")
+                if job.policy["profile"]["kind"] == "openai_compat" and (
+                        not confirm_remote or expected_endpoint_sig != job.expected_endpoint_sig):
+                    raise JobError("REMOTE_CONFIRM_REQUIRED")
+                self._require_capacity()
+                self._ensure_job_session()
+                previous = job.to_store_dict()
+                self._uploading_ids.add(jid)
+                try:
+                    job.saved_elapsed_ms = job.elapsed_ms()
+                    job.started_at = job.finished_at = None
+                    job.error = job.error_code = None
+                    job._pause_event.clear()
+                    job._shutdown_event.clear()
+                    job._cancel_event.clear()
+                    job.transition("queued")
+                    job.stage = "queued"
+                    await self._save(job)
+                    self._enqueue(job, path)
+                except BaseException:
+                    self._jobs[jid] = JobRecord.from_store_dict(previous, self.output_root)
+                    raise
+                finally:
+                    self._uploading_ids.discard(jid)
+                    self._maybe_release_session()
+                return job.to_dict()
+            else:
+                raise JobError("INVALID_JOB_STATE")
+            await self._save(job)
+            return job.to_dict()
+
+    def by_request(self, request_id):
+        return next((r for r in self._jobs.values() if r.client_request_id == request_id), None)
+
+    def _require_capacity(self):
+        if self._shutting_down:
+            raise ServiceShuttingDownError("Service shutting down")
+        occupied = int(self._active_job_id is not None) + len(self._queue) + len(self._uploading_ids)
+        if occupied >= MAX_QUEUED_JOBS + 1:
+            raise JobError("QUEUE_FULL", status=429)
+
+    def _enqueue(self, job, path):
+        if self._active_job_id is not None or self._queue or (self._worker_task and not self._worker_task.done()):
+            self._queue.append((job, path))
+        else:
+            self._start(job)
+            self._worker_task = self._active_task = asyncio.create_task(self._run_worker(job, path))
+
+    def _start(self, job):
+        self._active_job_id = job.id
+        job.transition("running")
+        job.run_epoch += 1
+        job.started_at = time.monotonic()
+        job.stage = "transcribe" if job.kind == "media" else "parse"
+        job.progress = None if job.kind == "media" else 0.0
+
     async def create_and_start_from_stream(
         self,
         filename: str,
@@ -285,6 +410,8 @@ class JobManager:
         encoding: str = "auto",
         client_request_id: str | None = None,
         expected_endpoint_sig: str | None = None,
+        source_lang: str | None = None,
+        declared_input_sha256: str | None = None,
     ) -> dict[str, Any]:
         if self._shutting_down:
             raise ServiceShuttingDownError("服務正在關閉，暫停接收新任務")
@@ -307,15 +434,23 @@ class JobManager:
         kind = "media" if is_media else ("text" if ext in TEXT_EXTS else "subtitle")
         max_bytes = MAX_MEDIA_BYTES if is_media else MAX_TEXT_BYTES
         unit_label = "非空行" if kind == "text" else "句"
-        req_id = client_request_id.strip()[:64] if isinstance(client_request_id, str) and client_request_id.strip() else None
+        req_id = client_request_id
+        if req_id is not None and not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", req_id):
+            raise JobError("INVALID_REQUEST_ID", status=400)
+        request_sha = digest(canonical([display_name, content_length, mode, asr_mode, enc, use_glossary,
+                                        source_lang, expected_endpoint_sig, declared_input_sha256]))
+        if req_id:
+            previous = self.by_request(req_id)
+            if previous:
+                if request_sha != previous.request_sha256:
+                    raise JobError("REQUEST_ID_CONFLICT")
+                return previous.to_dict()
 
         if content_length is not None and content_length > max_bytes:
             limit_mb = max_bytes // (1024 * 1024)
             raise PayloadTooLargeError(f"檔案大小超過上限（{limit_mb} MiB）")
 
-        running_slots = 1 if self._active_job_id is not None else 0
-        if running_slots + len(self._queue) + len(self._uploading_ids) >= MAX_QUEUED_JOBS + 1:
-            raise ValueError(f"排隊任務已達上限（最多 {MAX_QUEUED_JOBS} 筆），請等部分完成後再加入")
+        self._require_capacity()
 
         self.output_root.mkdir(parents=True, exist_ok=True)
         required_free = max(MIN_FREE_DISK_BYTES, (content_length or 0) + 32 * 1024 * 1024)
@@ -323,24 +458,26 @@ class JobManager:
         if free_bytes < required_free:
             raise InsufficientStorageError("磁碟剩餘空間不足，無法儲存上傳檔案與輸出成品")
 
-        # Synchronously claim (or reuse active batch) global session token BEFORE accepting upload bytes.
-        self._ensure_job_session()
-        if expected_endpoint_sig is not None:
-            actual_sig = self.translator.get_profile_for_mode(mode).endpoint_signature()
-            if actual_sig != expected_endpoint_sig:
-                self._maybe_release_session()
-                raise EndpointMismatchError("檔案翻譯模型端點已在其他視窗變更，請重新整理後再上傳")
-
+        actual_sig = self.translator.get_profile_for_mode(mode).endpoint_signature()
+        if expected_endpoint_sig is not None and actual_sig != expected_endpoint_sig:
+            self._ensure_job_session()
+            self._maybe_release_session()
+            raise EndpointMismatchError("Provider endpoint changed")
         job_id = uuid.uuid4().hex[:12]
-        self._uploading_ids.add(job_id)
+        while (job_id in self._jobs or (self.output_root / job_id).exists()
+               or (self.store and (job_id in self.store.quarantined or self.store.job_path(job_id).exists()))):
+            job_id = uuid.uuid4().hex[:12]
         job_dir = self.output_root / job_id
         input_path = job_dir / f"_input{ext}"
+        tmp_path = input_path
+        hasher = hashlib.sha256()
+        self._ensure_job_session()
+        self._uploading_ids.add(job_id)
+        self._uploads_done.clear()
         job: JobRecord | None = None
         fh = None
         handed_off = False
         try:
-            job_dir.mkdir(parents=True, exist_ok=True)
-
             now = time.monotonic()
             job = JobRecord(
                 id=job_id,
@@ -354,12 +491,19 @@ class JobManager:
                 encoding=enc,
                 output_dir=str(job_dir),
                 created_at=now,
-                started_at=now,
+                request_sha256=request_sha,
                 bytes_total=content_length,
                 client_request_id=req_id,
                 expected_endpoint_sig=expected_endpoint_sig,
                 unit_label=unit_label,
             )
+            if self.store:
+                job.policy = make_policy(self.cfg, self.translator, job, source_lang)
+                if job.policy["profile"]["kind"] == "openai_compat" and not expected_endpoint_sig:
+                    raise JobError("REMOTE_CONFIRM_REQUIRED")
+                job.expected_endpoint_sig = actual_sig
+                input_path = self.store.input_path(job)
+                tmp_path = input_path.with_suffix(".upload.tmp")
             self._jobs[job_id] = job
             self._trim_history()
 
@@ -368,7 +512,12 @@ class JobManager:
             job._loop = loop
             job._cancel_async_event = cancel_evt
 
-            fh = open(input_path, "wb")
+            if self.store:
+                await self.store.save(job)
+                job.policy["glossary"] = await asyncio.to_thread(snapshot, self.store, job)
+                job.contract_sha256 = digest(canonical(job.policy))
+            tmp_path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(tmp_path, "xb")
             total = 0
             ait = stream_iter.__aiter__()
             while True:
@@ -404,12 +553,15 @@ class JobManager:
                 if total > max_bytes:
                     limit_mb = max_bytes // (1024 * 1024)
                     raise PayloadTooLargeError(f"檔案大小超過上限（{limit_mb} MiB）")
+                hasher.update(chunk)
                 await asyncio.to_thread(self._write_chunk, fh, chunk)
                 job.bytes_received = total
                 if job.bytes_total and job.bytes_total > 0:
                     job.progress = min(1.0, total / job.bytes_total)
 
             await asyncio.to_thread(fh.flush)
+            if self.store:
+                await asyncio.to_thread(os.fsync, fh.fileno())
             fh.close()
             fh = None
 
@@ -419,44 +571,32 @@ class JobManager:
             if total == 0:
                 raise ValueError("上傳檔案不可為空")
 
-            self._uploading_ids.discard(job_id)
-            if self._active_job_id is None and not self._queue and (self._worker_task is None or self._worker_task.done()):
-                job.status = "running"
-                job.started_at = time.monotonic()
-                job.stage = "transcribe" if is_media else "parse"
-                job.progress = None if is_media else 0.0
-                self._active_job_id = job_id
-                task = asyncio.create_task(self._run_worker(job, input_path))
-                self._worker_task = task
-                self._active_task = task
-            else:
-                if len(self._queue) >= MAX_QUEUED_JOBS:
-                    raise ValueError(f"排隊任務已達上限（最多 {MAX_QUEUED_JOBS} 筆），請等部分完成後再加入")
-                job.status = "queued"
+            if self.store:
+                if content_length is not None and content_length != total:
+                    raise JobError("UPLOAD_INCOMPLETE", status=400)
+                if declared_input_sha256 and declared_input_sha256 != hasher.hexdigest():
+                    raise JobError("INPUT_DAMAGED", status=400)
+                await asyncio.to_thread(replace, tmp_path, input_path)
+                job.input_sha256 = hasher.hexdigest()
+            async with self._control_lock:
+                if self._shutting_down or job._cancel_event.is_set():
+                    raise asyncio.CancelledError
+                job.transition("queued")
                 job.stage = "queued"
                 job.progress = 0.0
-                job.started_at = None
-                self._queue.append((job, input_path))
-                if self._worker_task is None or self._worker_task.done():
-                    next_job, next_input = self._queue.popleft()
-                    next_job.status = "running"
-                    next_job.started_at = time.monotonic()
-                    next_job.stage = "transcribe" if next_job.kind == "media" else "parse"
-                    next_job.progress = None if next_job.kind == "media" else 0.0
-                    self._active_job_id = next_job.id
-                    task = asyncio.create_task(self._run_worker(next_job, next_input))
-                    self._worker_task = task
-                    self._active_task = task
+                await self._save(job)
+                self._uploading_ids.discard(job_id)
+                self._enqueue(job, input_path)
             handed_off = True
             return job.to_dict()
         except asyncio.CancelledError:
             if job is not None:
-                job.status = "cancelled"
+                job.transition("failed" if self._shutting_down else "cancelled")
                 job.error = "上傳已取消"
             raise
         except Exception as exc:
             if job is not None:
-                job.status = "failed"
+                job.transition("failed")
                 job.error = str(exc) or repr(exc)
             raise
         finally:
@@ -466,13 +606,20 @@ class JobManager:
                     fh.close()
                 except OSError:
                     pass
-            if not handed_off:
-                if job is not None:
-                    job.finished_at = time.monotonic()
-                self._safe_unlink(input_path)
-                self._safe_rmdir_if_empty(job_dir)
-                if self._active_job_id == job_id:
-                    self._active_job_id = None
+            try:
+                if not handed_off:
+                    self._safe_unlink(tmp_path)
+                    if not self.store:
+                        self._safe_rmdir_if_empty(job_dir)
+                    if job_id in self._jobs:
+                        job.finished_at = time.monotonic()
+                        if self.store:
+                            job.error_code = "UPLOAD_INCOMPLETE"
+                            job.error = job.error_code
+                            await self._save(job)
+            finally:
+                if not self._uploading_ids:
+                    self._uploads_done.set()
                 self._maybe_release_session()
 
     _build_export_specs = staticmethod(build_export_specs)
@@ -485,15 +632,14 @@ class JobManager:
             while current_pair is not None:
                 job, input_path = current_pair
                 current_pair = None
-                if job._cancel_event.is_set() or job.status in TERMINAL_STATUSES:
+                if job.status in TERMINAL_STATUSES:
+                    pass
+                elif job._cancel_event.is_set():
                     self._cleanup_queued_record(job, input_path)
+                    await self._save(job)
                 else:
-                    self._active_job_id = job.id
-                    if job.status != "running":
-                        job.status = "running"
-                        job.started_at = time.monotonic()
-                        job.stage = "transcribe" if job.kind == "media" else "parse"
-                        job.progress = None if job.kind == "media" else 0.0
+                    if job.status == "queued":
+                        self._start(job)
                     await self._execute_single_job(job, input_path)
                 if self._shutting_down:
                     break
@@ -509,46 +655,36 @@ class JobManager:
 
     async def _execute_single_job(self, job: JobRecord, input_path: Path) -> None:
         try:
+            await self._save(job)
             await self._executor.execute(job, input_path)
+            await self._save(job, job.status in ("completed", "completed_with_errors"))
+        except Exception as exc:
+            job.transition("failed")
+            job.error_code = "STORAGE_WRITE_FAILED"
+            job.error = job.error_code
+            logger.error("Job storage failed (%s)", type(exc).__name__)
         finally:
             if self._active_job_id == job.id:
                 self._active_job_id = None
 
     async def shutdown(self) -> None:
-        self._shutting_down = True
-        while self._queue:
-            q_rec, q_path = self._queue.popleft()
-            self._cleanup_queued_record(q_rec, q_path)
-        for jid in list(self._uploading_ids):
-            rec = self._jobs.get(jid)
-            if rec is not None:
-                self._signal_cancel(rec)
-                if rec.status in ACTIVE_STATUSES:
-                    rec.status = "cancelling"
+        async with self._control_lock:
+            self._shutting_down = True
+            for jid in self._uploading_ids:
+                self._signal_cancel(self._jobs[jid])
+            if self._active_job_id in self._jobs:
+                self._jobs[self._active_job_id]._shutdown_event.set()
+            pending = list(self._queue)
+            self._queue.clear()
+            for job, _ in pending:
+                job.transition("interrupted")
+                job.recoverable = True
+                await self._save(job)
+        await self._uploads_done.wait()
         task = self._worker_task or self._active_task
-        job_id = self._active_job_id
-        if job_id is not None:
-            rec = self._jobs.get(job_id)
-            if rec is not None:
-                self._signal_cancel(rec)
-                if rec.status in ACTIVE_STATUSES:
-                    rec.status = "cancelling"
-        if task is not None and not task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=15.0)
-            except TimeoutError:
-                task.cancel()
-                try:
-                    await asyncio.wait_for(task, timeout=2.0)
-                except (asyncio.CancelledError, TimeoutError, Exception):
-                    pass
-            except (asyncio.CancelledError, Exception):
-                pass
+        if task:
+            await asyncio.shield(task)
         self._maybe_release_session()
-        try:
-            await asyncio.wait_for(
-                asyncio.to_thread(self._media_executor.shutdown, wait=True, cancel_futures=True),
-                timeout=10.0,
-            )
-        except TimeoutError:
-            logger.warning("Job media executor did not exit within 10s during shutdown")
+        await asyncio.to_thread(self._media_executor.shutdown, wait=True, cancel_futures=True)
+        if self.store:
+            await self.store.close()

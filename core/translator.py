@@ -27,6 +27,7 @@ from core.prompts import (
     _SAKURA_LOOP_RETRY_OPTS,
     generation_options as _opts_for_style,
 )
+from core.job_policy import profile_key
 from core.providers import (
     DEFAULT_PROFILES,
     GALTRANSL_SYS,
@@ -1304,6 +1305,7 @@ class Translator:
         glossary_snapshot: dict[str, str],
         use_glossary: bool = True,
         source_lang: str = "ja",
+        execution_policy: dict | None = None,
     ) -> LineTranslation:
         """Shared single-line core used by both M2 text translation and M3 file jobs."""
         cleaned_src = src.strip()
@@ -1334,6 +1336,8 @@ class Translator:
         used_fallback = False
 
         for chunk in chunks:
+            if execution_policy and profile_key(prof, mode) != execution_policy["profile"]:
+                raise EndpointMismatchError("Job provider changed")
             matched = self._matched_glossary(chunk, glossary_snapshot) if use_glossary else []
             active_prof = prof
             deadline_sec = max(prof.timeout_sec, 15.0) if (prof.kind == "ollama" and mode == "live") else prof.timeout_sec
@@ -1368,6 +1372,9 @@ class Translator:
                 err_msg = self._redact(str(exc) or repr(exc))
                 if active_prof.kind == "openai_compat" and active_prof.fallback_to_local:
                     local_prof = self.registry.get_local_fallback_profile(mode, source_lang=source_lang)
+                    if execution_policy and local_prof is not None:
+                        if profile_key(local_prof, mode) != execution_policy["fallback"]:
+                            raise EndpointMismatchError("Job fallback changed")
                     if local_prof is not None:
                         logger.warning(
                             "Remote line translation transient error (%s -> %s fallback): %s",

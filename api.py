@@ -216,14 +216,19 @@ def create_app() -> FastAPI:
         app.state.shutting_down = bool(getattr(app.state, "shutting_down", False))
         app.state.overlay_callbacks = getattr(app.state, "overlay_callbacks", None)
 
-        await translator.refresh_ps()
         try:
+            await jobs.initialize()
+            await translator.refresh_ps()
             yield
         finally:
             app.state.shutting_down = True
-            await jobs.shutdown()
-            await live.shutdown()
-            await translator.close()
+            try:
+                await jobs.shutdown()
+            finally:
+                try:
+                    await live.shutdown()
+                finally:
+                    await translator.close()
 
     app = FastAPI(title="PrivateTranslator Local Kernel", version="1.0.0", lifespan=lifespan)
 

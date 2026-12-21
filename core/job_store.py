@@ -148,10 +148,14 @@ class JobStore:
             raise
 
     def _close(self):
+        was_ready = self.ready
+        self.ready = False
         try:
             if self.db is not None:
                 try:
-                    if self.ready:
+                    if self.db.in_transaction:
+                        self.db.rollback()
+                    elif was_ready:
                         self.db.execute("PRAGMA wal_checkpoint(PASSIVE)")
                 finally:
                     self.db.close()
@@ -204,6 +208,14 @@ class JobStore:
                         or data["client_request_id"] != row["client_request_id"]):
                     raise ValueError
                 job = JobRecord.from_store_dict(data, self.root)
+                for value in (job.created_at_ms, job.updated_at_ms, job.revision, job.run_epoch,
+                              job.checkpoint_seq, job.current_item, job.total_items, job.bytes_received,
+                              job.total_chars, job.failed_cues, job.truncated_cues, job.result_revision):
+                    if type(value) is not int or not 0 <= value < 2**63:
+                        raise ValueError
+                if not isinstance(job.outputs, list) or not isinstance(job.policy, dict):
+                    raise ValueError
+                job.to_summary()
                 self.input_path(job)
                 self.output_path(jid, None, job.safe_stem)
                 if job.status == "uploading":
@@ -227,7 +239,7 @@ class JobStore:
                 if data != job.to_store_dict():
                     self._save(job.to_store_dict())
                 result[jid] = job
-            except (KeyError, ValueError, TypeError, JobError, OSError):
+            except (KeyError, ValueError, TypeError, AttributeError, OverflowError, JobError, OSError):
                 self.quarantined.add(jid)
                 logger.warning("Isolated an invalid job record")
         return result

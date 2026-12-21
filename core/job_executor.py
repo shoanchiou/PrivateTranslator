@@ -11,7 +11,8 @@ from pathlib import Path
 from core import load_glossary
 from core.asr import ASREngine
 from core.job_exports import export_document, safe_rmdir_if_empty, safe_unlink
-from core.job_models import ERROR_LOG_LIMIT, JobRecord
+from core.job_models import ERROR_LOG_LIMIT, JobError, JobRecord
+from core.job_policy import check_policy, read_snapshot
 from core.media import MediaCancelledError, extract_and_transcribe_media
 from core.subtitles import SubtitleDocument, parse_document
 from core.translator import EndpointMismatchError, ModelSwitchError, Translator, TranslatorFatalError
@@ -25,6 +26,7 @@ class JobExecutor:
         self.asr = asr
         self.translator = translator
         self._media_executor = media_executor
+        self.store = None
 
     async def execute(self, job: JobRecord, input_path: Path) -> None:
         job_dir = Path(job.output_dir)
@@ -33,9 +35,12 @@ class JobExecutor:
 
         try:
             # --- Stage 1: Parse or Streaming Transcribe ---
-            if job._cancel_event.is_set():
+            if job._cancel_event.is_set() or job._shutdown_event.is_set() or job._pause_event.is_set():
                 raise MediaCancelledError("任務已取消")
 
+            if self.store:
+                check_policy(self.cfg, self.translator, job)
+                await asyncio.to_thread(self.store.verify_input, job)
             if job.kind == "media":
                 job.stage = "transcribe"
                 job.progress = 0.0
@@ -73,7 +78,7 @@ class JobExecutor:
                 doc = await asyncio.to_thread(parse_document, raw_bytes, job.source_format, job.encoding)
                 job.detected_encoding = doc.detected_encoding
 
-            if job._cancel_event.is_set():
+            if job._cancel_event.is_set() or job._shutdown_event.is_set() or job._pause_event.is_set():
                 raise MediaCancelledError("任務已取消")
 
             # --- Stage 2: Cue-by-Cue Translation (shared Translator core) ---
@@ -86,7 +91,11 @@ class JobExecutor:
             if doc.source_format == "txt" and doc.txt_lines:
                 cue_line_no = {cid: i for i, (_raw, cid) in enumerate(doc.txt_lines, start=1) if cid is not None}
 
-            glossary_snapshot = dict(load_glossary()) if job.use_glossary else {}
+            if self.store:
+                glossary_snapshot = await asyncio.to_thread(read_snapshot, self.store, job)
+                check_policy(self.cfg, self.translator, job)
+            else:
+                glossary_snapshot = dict(load_glossary()) if job.use_glossary else {}
             tr_cfg = self.cfg.get("translator", {})
             turns = int(tr_cfg.get("quality_history_turns", 6)) if job.mode == "quality" else int(
                 tr_cfg.get("live_history_turns", 2)
@@ -103,7 +112,7 @@ class JobExecutor:
                 job_source_lang = "auto" if active_prof.prompt_style == "general" else "ja"
 
             for idx, cue in enumerate(doc.cues, start=1):
-                if job._cancel_event.is_set():
+                if job._cancel_event.is_set() or job._shutdown_event.is_set() or job._pause_event.is_set():
                     raise MediaCancelledError("任務已取消")
 
                 sub_lines = cue.text.split("\n")
@@ -112,12 +121,15 @@ class JobExecutor:
                 cue_truncated = False
 
                 for sub in sub_lines:
-                    if job._cancel_event.is_set():
+                    if job._cancel_event.is_set() or job._shutdown_event.is_set() or job._pause_event.is_set():
                         raise MediaCancelledError("任務已取消")
                     stripped = sub.strip()
                     if not stripped:
                         translated_parts.append("")
                         continue
+                    if self.store:
+                        check_policy(self.cfg, self.translator, job)
+                        job_source_lang = job.policy["source_lang"]
                     res = await self.translator.translate_line(
                         src=stripped,
                         mode=job.mode,
@@ -125,6 +137,7 @@ class JobExecutor:
                         glossary_snapshot=glossary_snapshot,
                         use_glossary=job.use_glossary,
                         source_lang=job_source_lang,
+                        **({"execution_policy": job.policy} if self.store else {}),
                     )
                     if res.truncated:
                         cue_truncated = True
@@ -154,13 +167,15 @@ class JobExecutor:
                 job.current_item = idx
                 job.progress = idx / max(1, job.total_items)
 
-            if job._cancel_event.is_set():
+            if job._cancel_event.is_set() or job._shutdown_event.is_set() or job._pause_event.is_set():
                 raise MediaCancelledError("任務已取消")
 
             # --- Stage 3: Atomic Export ---
+            if self.store:
+                self.store.output_path(job.id).mkdir(exist_ok=True)
             await export_document(job, doc, cue_line_no)
             committed = True
-            job.status = (
+            job.transition(
                 "completed_with_errors"
                 if (job.failed_cues > 0 or job.truncated_cues > 0)
                 else "completed"
@@ -174,20 +189,23 @@ class JobExecutor:
                 job.truncated_cues,
             )
         except (MediaCancelledError, asyncio.CancelledError):
-            job.status = "cancelled"
+            if job._cancel_event.is_set():
+                job.transition("cancelled")
+            elif job._pause_event.is_set() and not job._shutdown_event.is_set():
+                job.transition("paused")
+            else:
+                job.transition("interrupted")
+                job.recoverable = True
             job.error = None
-            logger.info("Job %s cancelled cleanly", job.id)
-        except (TranslatorFatalError, ModelSwitchError) as exc:
-            job.status = "failed"
-            job.error = str(exc) or repr(exc)
-            logger.error("Job %s aborted due to fatal translator error: %s", job.id, job.error)
         except Exception as exc:
-            job.status = "failed"
-            job.error = str(exc) or repr(exc)
-            logger.exception("Job %s failed: %r", job.id, exc)
+            job.transition("failed")
+            job.error_code = exc.code if isinstance(exc, JobError) else "EXECUTION_FAILED"
+            job.error = job.error_code if self.store else (str(exc) or repr(exc))
+            job.recoverable = bool(self.store and job.input_sha256)
+            logger.error("Job %s failed (%s)", job.id, type(exc).__name__)
         finally:
-            # Clean up the input after processing; export_document owns temporary outputs.
-            safe_unlink(input_path)
-            if not committed:
-                safe_rmdir_if_empty(job_dir)
+            if not self.store:
+                safe_unlink(input_path)
+                if not committed:
+                    safe_rmdir_if_empty(job_dir)
             job.finished_at = time.monotonic()
