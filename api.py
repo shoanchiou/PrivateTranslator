@@ -11,21 +11,16 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from core import ensure_local_files, load_config, load_glossary, save_glossary, update_config
 from core.asr import ASREngine
 from core.gpu import get_gpu_telemetry_async
-from core.jobs import (
-    InsufficientStorageError,
-    JobManager,
-    PayloadTooLargeError,
-    ServiceShuttingDownError,
-)
+from core.jobs import JobManager
 from core.live import LivePipeline
 from core.translator import (
     EndpointMismatchError,
@@ -34,6 +29,8 @@ from core.translator import (
     TranslatorBusyError,
     TranslatorFatalError,
 )
+from routes.common import ensure_not_shutting_down
+from routes.jobs import _parse_bool_query, router as jobs_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -166,17 +163,6 @@ def _extract_message_text(content: Any) -> str:
     return ""
 
 
-def _parse_bool_query(value: str | bool, name: str = "use_glossary") -> bool:
-    if isinstance(value, bool):
-        return value
-    low = value.strip().lower()
-    if low in ("true", "1", "yes"):
-        return True
-    if low in ("false", "0", "no"):
-        return False
-    raise HTTPException(status_code=400, detail=f"{name} 必須是 true 或 false")
-
-
 def create_app() -> FastAPI:
     initial_cfg = load_config()
     fallback_port = int(initial_cfg["server"]["port"])
@@ -242,8 +228,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title="PrivateTranslator Local Kernel", version="1.0.0", lifespan=lifespan)
 
     def _ensure_not_shutting_down() -> None:
-        if getattr(app.state, "shutting_down", False):
-            raise HTTPException(status_code=503, detail="服務正在關閉中")
+        ensure_not_shutting_down(app)
 
     def _require_provider_admin(request: Request) -> None:
         raw_ct = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
@@ -731,128 +716,7 @@ def create_app() -> FastAPI:
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         }
 
-    # --- M3 File Translation Job Routes (raw binary streaming body, zero multipart dep) ---
-
-    @app.post("/v1/jobs", status_code=202)
-    async def jobs_create(
-        request: Request,
-        filename: str = Query(..., min_length=1, max_length=255),
-        mode: str = Query("quality"),
-        asr_mode: str = Query("quality"),
-        use_glossary: str = Query("true"),
-        encoding: str = Query("auto"),
-        client_request_id: str | None = Query(None, max_length=64),
-        expected_endpoint_sig: str | None = Query(None, max_length=512),
-    ):
-        _ensure_not_shutting_down()
-        content_type = (request.headers.get("content-type") or "").lower()
-        if "multipart/form-data" in content_type:
-            raise HTTPException(
-                status_code=415,
-                detail="請改用原始位元組串流上傳（Content-Type: application/octet-stream）並以 ?filename=... 傳遞檔名",
-            )
-
-        glossary_flag = _parse_bool_query(use_glossary, "use_glossary")
-        raw_len = request.headers.get("content-length")
-        content_length: int | None = None
-        if raw_len is not None:
-            try:
-                content_length = int(raw_len)
-                if content_length < 0:
-                    raise ValueError("negative length")
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail="無效的 Content-Length") from exc
-
-        jobs: JobManager = app.state.jobs
-        try:
-            return await jobs.create_and_start_from_stream(
-                filename=filename,
-                stream_iter=request.stream(),
-                content_length=content_length,
-                mode=mode.strip().lower(),
-                asr_mode=asr_mode.strip().lower(),
-                use_glossary=glossary_flag,
-                encoding=encoding.strip().lower(),
-                client_request_id=client_request_id,
-                expected_endpoint_sig=expected_endpoint_sig,
-            )
-        except ServiceShuttingDownError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except PayloadTooLargeError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
-        except InsufficientStorageError as exc:
-            raise HTTPException(status_code=507, detail=str(exc)) from exc
-        except (TranslatorBusyError, EndpointMismatchError) as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.get("/v1/jobs")
-    async def jobs_list():
-        jobs: JobManager = app.state.jobs
-        return {"jobs": jobs.list_jobs(), **jobs.get_queue_stats()}
-
-    @app.post("/v1/jobs/cancel-all")
-    async def jobs_cancel_all():
-        jobs: JobManager = app.state.jobs
-        return jobs.cancel_all_jobs()
-
-    @app.get("/v1/jobs/{job_id}")
-    async def jobs_get(job_id: str):
-        jobs: JobManager = app.state.jobs
-        data = jobs.get_job(job_id)
-        if data is None:
-            raise HTTPException(status_code=404, detail="找不到指定的任務")
-        return data
-
-    @app.get("/v1/jobs/{job_id}/items")
-    async def jobs_items(
-        job_id: str,
-        offset: int = Query(0, ge=0),
-        limit: int = Query(200, ge=1, le=1000),
-    ):
-        jobs: JobManager = app.state.jobs
-        data = jobs.get_job_items(job_id, offset=offset, limit=limit)
-        if data is None:
-            raise HTTPException(status_code=404, detail="找不到指定的任務")
-        return data
-
-    @app.post("/v1/jobs/{job_id}/cancel")
-    async def jobs_cancel(job_id: str):
-        jobs: JobManager = app.state.jobs
-        data = jobs.cancel_job(job_id)
-        if data is None:
-            raise HTTPException(status_code=404, detail="找不到指定的任務")
-        return data
-
-    @app.post("/v1/jobs/{job_id}/open-folder")
-    async def jobs_open_folder(job_id: str):
-        jobs: JobManager = app.state.jobs
-        folder = jobs.get_output_dir(job_id)
-        if folder is None:
-            raise HTTPException(status_code=404, detail="找不到指定的任務輸出資料夾")
-        try:
-            os.startfile(str(folder))  # type: ignore[attr-defined]
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"無法開啟資料夾：{exc}") from exc
-        return {"ok": True, "path": str(folder)}
-
-    @app.get("/v1/jobs/{job_id}/download/{key}")
-    async def jobs_download(job_id: str, key: str):
-        jobs: JobManager = app.state.jobs
-        found = jobs.get_download_file(job_id, key)
-        if found is None:
-            raise HTTPException(status_code=404, detail="找不到指定的輸出檔案")
-        file_path, download_name = found
-        encoded_name = quote(download_name, safe="")
-        return FileResponse(
-            path=file_path,
-            media_type="text/plain; charset=utf-8",
-            headers={
-                "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}",
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+    app.include_router(jobs_router)
 
     # --- Pure Read-Only Caption Broadcast WS ---
 
