@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import httpx
 
 from core import PROJECT_ROOT, update_config
+from core.defaults import DEFAULT_PROFILES
 
 logger = logging.getLogger(__name__)
 
@@ -55,61 +56,6 @@ GENERAL_SYS = (
     "（後續會統一轉換為台灣繁體中文），嚴格遵守提供的術語表與上下文，"
     "僅輸出譯文，不添加任何解釋、標註或多餘換行。"
 )
-
-DEFAULT_PROFILES: list[dict[str, Any]] = [
-    {
-        "id": "local_sakura",
-        "name": "Sakura-1.5B",
-        "kind": "ollama",
-        "base_url": "http://127.0.0.1:11434",
-        "model": "sakura-1.5b:latest",
-        "prompt_style": "sakura",
-        "timeout_sec": 15.0,
-        "live_timeout_sec": 2.5,
-        "num_ctx": 2048,
-        "fallback_to_local": False,
-        "builtin": True,
-    },
-    {
-        "id": "local_galtransl",
-        "name": "GalTransl-v4-4B",
-        "kind": "ollama",
-        "base_url": "http://127.0.0.1:11434",
-        "model": "hf.co/SakuraLLM/GalTransl-v4-4B-2601:Q5_K_S",
-        "prompt_style": "galtransl",
-        "timeout_sec": 45.0,
-        "live_timeout_sec": 15.0,
-        "num_ctx": 4096,
-        "fallback_to_local": False,
-        "builtin": True,
-    },
-    {
-        "id": "modal_remote",
-        "name": "Sakura-14B",
-        "kind": "openai_compat",
-        "base_url": "",
-        "model": "sakura-14b",
-        "prompt_style": "sakura",
-        "timeout_sec": 90.0,
-        "live_timeout_sec": 6.0,
-        "num_ctx": 4096,
-        "fallback_to_local": True,
-        "builtin": True,
-    },
-    {
-        "id": "custom_remote",
-        "name": "自訂遠端模型",
-        "kind": "openai_compat",
-        "base_url": "",
-        "model": "sakura-14b",
-        "prompt_style": "general",
-        "timeout_sec": 60.0,
-        "live_timeout_sec": 5.0,
-        "num_ctx": 4096,
-        "fallback_to_local": True,
-        "builtin": True,
-    },
-]
 
 # --- Typed Provider Errors ---
 
