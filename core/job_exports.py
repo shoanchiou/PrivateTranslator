@@ -66,6 +66,7 @@ def commit_tmp_files(pairs: list[tuple[Path, Path]]) -> None:
                 pass
         raise
 
+
 async def export_document(job: JobRecord, doc: SubtitleDocument, cue_line_no: dict[int, int]) -> None:
     job_dir = Path(job.output_dir)
     tmp_paths: list[Path] = []
