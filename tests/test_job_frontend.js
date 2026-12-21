@@ -119,10 +119,89 @@ async function pagesAndRevisions() {
   assert.notStrictEqual(preview(h), original);
   await h.getEl("fileSaveAllDir").onclick();
   assert.deepStrictEqual(urls, ["/v1/jobs/same/download/txt_zh?version=2"]);
-  await h.getEl("fileNext").onclick();
-  assert.strictEqual(h.getEl("fileNext").disabled, true);
   await h.getEl("fileHistory").onclick();
   assert.strictEqual(h.getEl("fileJobGrid").hidden, true);
+  assert.strictEqual(h.getEl("fileHistoryPanel").hidden, false);
+  await h.getEl("fileNext").onclick();
+  assert.strictEqual(h.getEl("fileNext").disabled, true);
+  await h.getEl("fileShowArchived").onclick();
+  assert.strictEqual(h.getEl("fileHistoryList").hidden, true);
+  assert.strictEqual(h.getEl("fileHistoryEmpty").hidden, false);
+}
+
+async function uxAndHistoryView() {
+  let stopCalled = 0;
+  let resolveTr;
+  const h = makeHarness({
+    kernelOverrides: {
+      stop: async () => { stopCalled++; return { running: false, starting: false }; },
+      translate: () => new Promise(resolve => { resolveTr = resolve; }),
+      listJobs: async () => ({
+        instance_id: "A",
+        jobs: [
+          { id: "r1", filename: "run.srt", status: "running", progress: 0.3 },
+          { id: "c1", filename: "done1.srt", status: "completed", outputs: [] },
+          { id: "c2", filename: "done2.srt", status: "completed", outputs: [] },
+          { id: "c3", filename: "done3.srt", status: "completed", outputs: [] },
+          { id: "c4", filename: "done4.srt", status: "completed", outputs: [] },
+          { id: "old1", filename: "legacy.srt", status: "legacy", legacy: true, outputs: [{ key: "srt_bilingual", label: "雙語 SRT", filename: "legacy.bilingual.srt", url: "/l" }] }
+        ]
+      })
+    }
+  });
+  h.ctx.Option = class Option { constructor(text, value) { this.text = text; this.value = value; } };
+  h.bringOnline({ instance_id: "A", live: { running: true, starting: false }, translator: { live_endpoint_sig: "s", quality_endpoint_sig: "q" } });
+  h.kernelCallbacks.onStatus({ running: true, starting: false });
+  await flush();
+
+  // 1. Cross-page header Stop Live button works when live is running
+  assert.strictEqual(h.getEl("headerStopLive").hidden, false);
+  await h.getEl("headerStopLive").onclick();
+  await flush();
+  assert.strictEqual(stopCalled, 1);
+
+  // 2. Single file uses unified list with working Remove button
+  h.getEl("fileInput").files = [{ name: "one.srt", size: 100, lastModified: 1 }];
+  h.getEl("fileInput").onchange();
+  assert.strictEqual(h.getEl("filePicked").hidden, true);
+  assert.strictEqual(h.getEl("filePickedList").hidden, false);
+  assert.strictEqual(h.getEl("filePickedList").children.length, 1);
+  const rmBtn = h.getEl("filePickedList").children[0].children[2];
+  assert.strictEqual(rmBtn.textContent, "移除");
+  rmBtn.onclick();
+  assert.strictEqual(h.getEl("filePickedList").hidden, true);
+
+  // 3. Main view keeps active + 3 recent completed jobs, hides legacy/older behind History
+  assert.strictEqual(h.getEl("fileJobGrid").children.length, 4);
+  assert.strictEqual(h.getEl("fileQueueMore").hidden, false);
+  assert.ok(h.getEl("fileQueueMore").textContent.includes("2"));
+  await h.getEl("fileHistory").onclick();
+  assert.strictEqual(h.getEl("fileHistoryList").children.length, 6);
+  const legacyRowText = h.getEl("fileHistoryList").children[5].children[0].children[1].textContent;
+  assert.ok(!legacyRowText.includes("舊版成品"), legacyRowText);
+  assert.ok(legacyRowText.includes("已完成"), legacyRowText);
+
+  // 4. Text refine dims stale result and disables copy during next submit
+  h.kernelCallbacks.onStatus({ running: false, starting: false });
+  h.getEl("trKeepContext").checked = false;
+  h.getEl("trUseGlossary").checked = false;
+  h.getEl("trInput").value = "A";
+  const p1 = h.getEl("trSubmit").onclick();
+  resolveTr({ lines: [{ ja: "A", zh_tw: "甲", ok: true }], elapsed_ms: 10 });
+  await p1;
+  assert.strictEqual(h.getEl("trCopyAll").disabled, false);
+  assert.strictEqual(h.getEl("trLines").classList.contains("stale"), false);
+
+  h.getEl("trInput").value = "B";
+  const p2 = h.getEl("trSubmit").onclick();
+  assert.strictEqual(h.getEl("trLines").classList.contains("stale"), true);
+  assert.strictEqual(h.getEl("trCopyAll").disabled, true);
+  assert.strictEqual(h.getEl("trPrevNote").hidden, false);
+  resolveTr({ lines: [{ ja: "B", zh_tw: "乙", ok: true }], elapsed_ms: 10 });
+  await p2;
+  assert.strictEqual(h.getEl("trLines").classList.contains("stale"), false);
+  assert.strictEqual(h.getEl("trCopyAll").disabled, false);
+  assert.strictEqual(h.getEl("trPrevNote").hidden, true);
 }
 
 async function credentialsFollowInstance() {
@@ -157,6 +236,7 @@ async function credentialsFollowInstance() {
   await staleInstance();
   await exactReconcile();
   await pagesAndRevisions();
+  await uxAndHistoryView();
   await credentialsFollowInstance();
-  console.log("PASS Jobs UI confirmations, instance guards, exact reconcile, previews, paging and pinned downloads");
+  console.log("PASS Jobs UI confirmations, instance guards, exact reconcile, previews, paging, UX fixes, history view and pinned downloads");
 })().catch(err => { console.error(err); process.exitCode = 1; });

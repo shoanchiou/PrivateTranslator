@@ -785,6 +785,13 @@
     $("start").dataset.state = stopping ? "pending" : warming || running ? "live" : "idle";
     write("startText", stopping ? "停止中…" : warming ? "取消預熱" : running ? "停止收音" :
       pending ? "啟動中…" : otherBusy ? "其他功能忙碌中" : "開始收音");
+    const hStop = $("headerStopLive");
+    if (hStop) {
+      const showHeaderStop = online && (running || warming || stopping);
+      hStop.hidden = !showHeaderStop;
+      hStop.disabled = !online || stopping;
+      write("headerStopLiveText", stopping ? "停止中…" : warming ? "取消預熱" : "停止收音");
+    }
     const overlayBtn = $("showOverlayBtn");
     if (overlayBtn) {
       const ovAvail = online && health?.overlay?.available !== false;
@@ -807,6 +814,7 @@
     syncModelLabels();
     renderEnvHealthBar();
     syncTranslateAvailability();
+    syncTrStaleUI();
     syncFileAvailability();
     notice();
     preview();
@@ -816,6 +824,10 @@
 
   // --- M2/M3: 統一互斥狀態、文字精翻（依端點隔離上文）、術語表抽屜、檔案翻譯 ---
   let trBusy = false;
+  let trSubmitPending = false;
+  let trRetranslatingIdx = -1;
+  let trPrevFailed = false;
+  let trLineCards = [];
   const trContextStore = new Map();
   let lastTrProviderSig = "";
   let trContextRev = 0;
@@ -888,7 +900,11 @@
   let lastInstanceId = "";
   let jobsFetchSeq = 0;
   let jobGeneration = 0;
+  const RECENT_COMPLETED_LIMIT = 3;
   let showArchived = false;
+  let historyOpen = false;
+  let histQuery = "";
+  let histSearchTimer = null;
   let nextCursor = null;
   const cursors = [null];
   const pendingUploads = new WeakMap();
@@ -940,6 +956,10 @@
     cursors.length = 1;
     nextCursor = null;
     showArchived = false;
+    historyOpen = false;
+    histQuery = "";
+    if (histSearchTimer) { clearTimeout(histSearchTimer); histSearchTimer = null; }
+    if ($("fileHistSearch")) $("fileHistSearch").value = "";
     expandedJobs.clear();
     jobCardCache.clear();
     ++jobsFetchSeq;
@@ -967,7 +987,7 @@
   }
 
   function busyReason(mode) {
-    if (mode === "live") return "即時字幕運行中（共用 GPU 顯存），停止收音後才能使用。";
+    if (mode === "live") return "即時字幕收音中（共用 GPU 顯存），點右上角「停止收音」後即可使用。";
     if (mode === "translate") return "文字精翻進行中，請等待完成後再試。";
     if (mode === "job") return "檔案翻譯任務進行中，請等待完成或取消後再試。";
     if (mode === "cancelling") return "檔案翻譯正在取消與清理資源，請稍候…";
@@ -1025,15 +1045,47 @@
     $("trError").hidden = !msg;
   }
 
+  function syncTrStaleUI() {
+    const linesBox = $("trLines");
+    const hasLines = trLastLines.some(l => l.ja || l.zh_tw);
+    const staleAll = trSubmitPending && hasLines;
+    if (linesBox) linesBox.classList.toggle("stale", staleAll);
+    const copyAllBtn = $("trCopyAll");
+    if (copyAllBtn) copyAllBtn.disabled = trBusy || !trLastLines.some(l => l.zh_tw);
+    const prevNote = $("trPrevNote");
+    if (prevNote) {
+      if (staleAll) {
+        prevNote.textContent = "翻譯中…（下方為上一筆結果，完成後自動更新）";
+        prevNote.className = "tr-prev-note";
+        prevNote.hidden = false;
+      } else if (trPrevFailed && hasLines) {
+        prevNote.textContent = "本次翻譯失敗，下方仍保留上一筆結果。";
+        prevNote.className = "tr-prev-note err";
+        prevNote.hidden = false;
+      } else {
+        prevNote.textContent = "";
+        prevNote.hidden = true;
+      }
+    }
+    for (const item of trLineCards) {
+      const isThisRetranslating = trRetranslatingIdx === item.idx;
+      item.card.classList.toggle("retranslating", isThisRetranslating);
+      item.copyBtn.disabled = trBusy;
+      item.retryBtn.disabled = trBusy;
+      item.retryBtn.textContent = isThisRetranslating ? "重譯中…" : "重譯";
+    }
+  }
+
   function renderTrLines(lines) {
     trLastLines = lines;
-    $("trCopyAll").disabled = !lines.some(l => l.zh_tw);
+    trLineCards = [];
     const box = $("trLines");
     box.replaceChildren();
     if (!lines.length) {
       const empty = element("div", "在左側貼上日文後按「開始翻譯」即可查看逐句結果，每句皆可單獨重譯。");
       empty.className = "gloss-empty";
       box.append(empty);
+      syncTrStaleUI();
       return;
     }
     lines.forEach((line, idx) => {
@@ -1058,6 +1110,7 @@
       copyBtn.type = "button";
       copyBtn.className = "outline";
       copyBtn.onclick = async () => {
+        if (trBusy) return;
         try {
           await navigator.clipboard.writeText(line.zh_tw);
           toast("已複製此句譯文");
@@ -1071,7 +1124,9 @@
       bar.append(warn, btns);
       card.append(jaEl, zhEl, bar);
       box.append(card);
+      trLineCards.push({ idx, card, copyBtn, retryBtn });
     });
+    syncTrStaleUI();
   }
 
   async function retranslateLine(idx) {
@@ -1096,6 +1151,7 @@
     const ctxRevAtStart = trContextRev;
 
     trBusy = true;
+    trRetranslatingIdx = idx;
     showTrError("");
     controls();
     try {
@@ -1152,6 +1208,7 @@
       showTrError(err.message);
     } finally {
       trBusy = false;
+      trRetranslatingIdx = -1;
       controls();
       if (typeof pollTelemetryNow === "function") pollTelemetryNow();
     }
@@ -1178,6 +1235,8 @@
     const ctxRevAtStart = trContextRev;
 
     trBusy = true;
+    trSubmitPending = true;
+    trPrevFailed = false;
     showTrError("");
     write("trStats", "翻譯中（首次切換模型可能需數秒）…");
     controls();
@@ -1195,6 +1254,7 @@
         ...l,
         provider_sig: sameRev ? provSig : ""
       }));
+      trPrevFailed = false;
       renderTrLines(taggedLines);
       if (sameRev) {
         trLastLinesProviderSig = provSig;
@@ -1224,10 +1284,12 @@
         trContextRev++;
         kernel.retry();
       }
+      trPrevFailed = trLastLines.some(l => l.ja || l.zh_tw);
       showTrError(err.message);
       write("trStats", "翻譯失敗");
     } finally {
       trBusy = false;
+      trSubmitPending = false;
       controls();
       if (typeof pollTelemetryNow === "function") pollTelemetryNow();
     }
@@ -1256,7 +1318,7 @@
     pausing: "暫停中",
     paused: "已暫停",
     interrupted: "等待繼續",
-    legacy: "舊版成品",
+    legacy: "已完成",
     uploading: "上傳中",
     queued: "排隊中",
     running: "處理中",
@@ -1298,19 +1360,6 @@
     if ($("fileAsrWrap")) $("fileAsrWrap").hidden = !hasMedia;
     if ($("fileEncodingWrap")) $("fileEncodingWrap").hidden = !hasTextOrSub;
 
-    if (pickedFiles.length === 1) {
-      const f = pickedFiles[0];
-      const ext = fileExt(f.name);
-      write("filePickedName", f.name);
-      write("filePickedMeta", ext.toUpperCase() + " · " + formatBytes(f.size));
-      if (singleBox) singleBox.hidden = false;
-      if (listBox) { listBox.hidden = true; listBox.replaceChildren(); }
-      const isMedia = MEDIA_EXTS.has(ext);
-      const isText = TEXT_EXTS.has(ext);
-      write("fileStatusHint", isMedia ? "將以串流方式解碼音軌並逐段辨識翻譯" : isText ? "將保留段落與空行，匯出 TXT" : "將保留原始時間軸，匯出 SRT / TXT / LRC");
-      return;
-    }
-
     if (singleBox) singleBox.hidden = true;
     if (listBox) {
       listBox.hidden = false;
@@ -1335,8 +1384,17 @@
         return row;
       }));
     }
+    if (pickedFiles.length === 1) {
+      const f = pickedFiles[0];
+      const ext = fileExt(f.name);
+      const isMedia = MEDIA_EXTS.has(ext);
+      const isText = TEXT_EXTS.has(ext);
+      const modeHint = isMedia ? "將解碼音軌並逐段辨識翻譯" : isText ? "保留段落與空行，預設匯出雙語 TXT" : "保留原始時間軸，預設匯出雙語 SRT";
+      write("fileStatusHint", `已選 1 個檔案（${formatBytes(f.size)}）· ${modeHint}`);
+      return;
+    }
     const totalBytes = pickedFiles.reduce((acc, f) => acc + f.size, 0);
-    write("fileStatusHint", `已選 ${pickedFiles.length} 個檔案（共 ${formatBytes(totalBytes)}），按下開始後將自動依序排隊`);
+    write("fileStatusHint", `已選 ${pickedFiles.length} 個檔案（共 ${formatBytes(totalBytes)}），可繼續新增或移除；按下開始後依序排隊`);
   }
 
   function pickFiles(fileList) {
@@ -1383,9 +1441,9 @@
 
   function syncFileColsUI() {
     const grid = $("fileJobGrid");
-    if (grid) grid.classList.toggle("cols-2", fileCols === 2);
-    if ($("fileCols1")) $("fileCols1").setAttribute("aria-pressed", String(fileCols === 1));
-    if ($("fileCols2")) $("fileCols2").setAttribute("aria-pressed", String(fileCols === 2));
+    if (grid) grid.classList.toggle("cols-2", false);
+    if ($("fileCols1")) $("fileCols1").setAttribute("aria-pressed", "true");
+    if ($("fileCols2")) $("fileCols2").setAttribute("aria-pressed", "false");
   }
   if ($("fileCols1")) {
     $("fileCols1").onclick = () => {
@@ -1428,10 +1486,16 @@
       $("fileCancelAll").hidden = !showCancelAll;
       $("fileCancelAll").disabled = !showCancelAll;
     }
-    $("filePauseAll").hidden = !jobsList.some(j => j.can_pause);
-    $("fileHistory").setAttribute("aria-pressed", String(showArchived));
-    $("fileHistory").textContent = showArchived ? "返回任務" : "已封存";
-    $("filePages").hidden = !nextCursor && cursors.length === 1;
+    $("filePauseAll").hidden = historyOpen || !jobsList.some(j => j.can_pause);
+    if ($("fileCancelAll") && historyOpen) $("fileCancelAll").hidden = true;
+    write("filePanelTitle", historyOpen ? "歷史紀錄" : "目前任務");
+    $("fileHistory").setAttribute("aria-pressed", String(historyOpen));
+    $("fileHistory").textContent = historyOpen ? "返回目前任務" : "歷史紀錄";
+    if ($("fileHistAll")) $("fileHistAll").setAttribute("aria-pressed", String(!showArchived));
+    if ($("fileShowArchived")) $("fileShowArchived").setAttribute("aria-pressed", String(showArchived));
+    if ($("fileActiveWrap")) $("fileActiveWrap").hidden = historyOpen;
+    if ($("fileHistoryPanel")) $("fileHistoryPanel").hidden = !historyOpen;
+    $("filePages").hidden = !historyOpen || (!nextCursor && cursors.length === 1);
     $("filePrev").disabled = cursors.length === 1;
     $("fileNext").disabled = !nextCursor;
     write("filePageLabel", "第 " + cursors.length + " 頁");
@@ -1662,6 +1726,7 @@
       if (!isCurrentJob(generation, result)) return;
       showFileError("");
       if (action === "resume" || action === "retry-failed") {
+        historyOpen = false;
         showArchived = false;
         cursors.length = 1;
       }
@@ -1718,19 +1783,12 @@
     rec.metaEl.hidden = !nextMeta;
     if (rec.metaEl.textContent !== nextMeta) rec.metaEl.textContent = nextMeta;
 
-    const outputs = job.outputs || [];
-    const nextOutputsSig = job.published_version + "|" + outputs.map(o => `${o.filename}|${o.url}|${o.label}|${o.sha256}`).join(";");
-    rec.dlRow.hidden = !outputs.length;
+    const formats = _getJobFormats(job);
+    const nextOutputsSig = job.published_version + "|" + formats.map(o => `${o.key}|${o.filename}|${o.url}|${o.label}|${o.sha256 || ""}`).join(";");
+    rec.dlRow.hidden = !formats.length;
     if (rec.outputsSig !== nextOutputsSig) {
       rec.outputsSig = nextOutputsSig;
-      rec.dlRow.replaceChildren(...outputs.map(out => {
-        const dlBtn = element("button", out.label);
-        dlBtn.type = "button";
-        dlBtn.className = "job-dl-btn";
-        dlBtn.title = "選擇資料夾儲存 " + out.filename;
-        dlBtn.onclick = () => saveUrlWithPicker(out.url, out.filename);
-        return dlBtn;
-      }));
+      rec.dlRow.replaceChildren(..._buildDownloadControls(formats, { primaryPrefix: "下載", alignRight: false }));
     }
 
     const canPreview = !!job.published_version || job.status === "completed" || job.status === "completed_with_errors";
@@ -1787,6 +1845,173 @@
     }
   }
 
+  function _closeFmtMenus() {
+    for (const menu of document.querySelectorAll(".fmt-menu:not([hidden])")) {
+      menu.hidden = true;
+    }
+  }
+  document.addEventListener("click", ev => {
+    if (!ev.target?.closest?.(".fmt-dd")) _closeFmtMenus();
+  });
+  document.addEventListener("keydown", ev => {
+    if (ev.key === "Escape") _closeFmtMenus();
+  });
+
+  function _getJobFormats(job) {
+    if (Array.isArray(job.available_formats) && job.available_formats.length) {
+      return job.available_formats;
+    }
+    const raw = (job.outputs || []).slice();
+    const order = {
+      srt_bilingual: 0,
+      srt_zh: 1,
+      txt_bilingual: 2,
+      txt_zh: 3,
+      lrc_bilingual: 4,
+      lrc_zh: 5
+    };
+    return raw.sort((a, b) => (order[a?.key] ?? 99) - (order[b?.key] ?? 99));
+  }
+
+  function _buildDownloadControls(formats, { primaryPrefix = "", alignRight = false } = {}) {
+    if (!formats.length) return [];
+    const primary = formats[0];
+    const primaryText = primaryPrefix && primary.label && !primary.label.startsWith(primaryPrefix)
+      ? `${primaryPrefix}${primary.label}`
+      : (primary.label || "下載");
+    const dlBtn = element("button", primaryText);
+    dlBtn.type = "button";
+    dlBtn.className = "job-dl-btn primary-dl";
+    dlBtn.title = "選擇資料夾儲存 " + (primary.filename || "");
+    dlBtn.onclick = () => saveUrlWithPicker(primary.url, primary.filename);
+    const nodes = [dlBtn];
+    if (formats.length > 1) {
+      const dd = document.createElement("div");
+      dd.className = "fmt-dd";
+      const toggle = element("button", "其他格式 ▾");
+      toggle.type = "button";
+      toggle.className = "fmt-toggle";
+      toggle.setAttribute("aria-expanded", "false");
+      const menu = document.createElement("div");
+      menu.className = alignRight ? "fmt-menu align-right" : "fmt-menu";
+      menu.hidden = true;
+      for (const fmt of formats.slice(1)) {
+        const item = element("button", fmt.label || fmt.filename || fmt.key);
+        item.type = "button";
+        item.title = "選擇資料夾儲存 " + (fmt.filename || "");
+        item.onclick = ev => {
+          ev?.stopPropagation?.();
+          menu.hidden = true;
+          toggle.setAttribute("aria-expanded", "false");
+          saveUrlWithPicker(fmt.url, fmt.filename);
+        };
+        menu.append(item);
+      }
+      toggle.onclick = ev => {
+        ev?.stopPropagation?.();
+        const willOpen = menu.hidden;
+        _closeFmtMenus();
+        menu.hidden = !willOpen;
+        toggle.setAttribute("aria-expanded", String(willOpen));
+      };
+      dd.append(toggle, menu);
+      nodes.push(dd);
+    }
+    return nodes;
+  }
+
+  function _formatJobTime(ms) {
+    if (!ms) return "";
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = n => String(n).padStart(2, "0");
+    return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function _partitionMainJobs(list) {
+    const visible = [];
+    let recentDone = 0;
+    let hiddenCount = 0;
+    for (const job of list) {
+      if (job.archived) { hiddenCount++; continue; }
+      const isUrgent = ACTIVE_JOB_STATUSES.has(job.status) || job.status === "paused" || job.status === "interrupted";
+      if (isUrgent) {
+        visible.push(job);
+      } else if (!job.legacy && job.status !== "legacy" && recentDone < RECENT_COMPLETED_LIMIT) {
+        visible.push(job);
+        recentDone++;
+      } else {
+        hiddenCount++;
+      }
+    }
+    return { visible, hiddenCount };
+  }
+
+  function _renderHistoryList() {
+    const listEl = $("fileHistoryList");
+    const emptyEl = $("fileHistoryEmpty");
+    if (!listEl || !emptyEl) return;
+    if (!jobsList.length) {
+      listEl.hidden = true;
+      listEl.replaceChildren();
+      emptyEl.hidden = false;
+      write("fileJobBadge", showArchived ? "已封存 0" : "0 筆");
+      return;
+    }
+    emptyEl.hidden = true;
+    listEl.hidden = false;
+    write("fileJobBadge", `${showArchived ? "已封存 " : ""}${jobsList.length} 筆${nextCursor ? "+" : ""}`);
+    listEl.replaceChildren(...jobsList.map(job => {
+      const row = document.createElement("div");
+      row.className = "history-row";
+      const main = document.createElement("div");
+      main.className = "history-row-main";
+      const title = element("div", job.filename || "未命名檔案");
+      title.className = "history-row-title";
+      title.title = job.filename || "";
+      const metaBits = [];
+      const ts = _formatJobTime(job.updated_at_ms || job.created_at_ms);
+      if (ts) metaBits.push(ts);
+      metaBits.push(STATUS_LABEL[job.status] || job.status);
+      if (job.failed_cues > 0) metaBits.push(`失敗 ${job.failed_cues}`);
+      const meta = element("div", metaBits.join(" · "));
+      meta.className = "history-row-meta";
+      main.append(title, meta);
+
+      const acts = document.createElement("div");
+      acts.className = "history-row-actions";
+      const formats = _getJobFormats(job);
+      if (formats.length) {
+        acts.append(..._buildDownloadControls(formats, { primaryPrefix: "", alignRight: true }));
+      }
+      if (job.can_open_folder ?? ((job.outputs || []).length > 0)) {
+        const openBtn = element("button", "開啟資料夾");
+        openBtn.type = "button";
+        openBtn.className = "outline job-action";
+        openBtn.onclick = async () => {
+          try { await kernel.openJobFolder(job.id); }
+          catch (err) { toast("開啟資料夾失敗：" + err.message); }
+        };
+        acts.append(openBtn);
+      }
+      for (const [action, label] of [["resume", "繼續"], ["retry-failed", "僅重試失敗"], ["archive", "封存"], ["restore", "復原"]]) {
+        if (!job["can_" + action.replace("-", "_")]) continue;
+        const btn = element("button", label);
+        btn.type = "button";
+        btn.className = "outline job-action";
+        btn.onclick = () => {
+          let rec = jobCardCache.get(job.id);
+          if (!rec) { rec = { job, pending: false }; jobCardCache.set(job.id, rec); }
+          else rec.job = job;
+          return changeJob(rec, action);
+        };
+        acts.append(btn);
+      }
+      row.append(main, acts);
+      return row;
+    }));
+  }
+
   function renderJobGrid() {
     const grid = $("fileJobGrid");
     if (!grid) return;
@@ -1804,7 +2029,30 @@
       if (!aliveIds.has(id)) expandedJobs.delete(id);
     }
 
-    if (!jobsList.length) {
+    if (historyOpen) {
+      grid.hidden = true;
+      grid.replaceChildren();
+      if ($("fileEmpty")) $("fileEmpty").hidden = true;
+      if ($("fileQueueMore")) $("fileQueueMore").hidden = true;
+      _renderHistoryList();
+      syncFileAvailability();
+      return;
+    }
+
+    const { visible, hiddenCount } = _partitionMainJobs(jobsList);
+    const moreNote = $("fileQueueMore");
+    if (moreNote) {
+      if (hiddenCount > 0 || nextCursor) {
+        moreNote.textContent = hiddenCount > 0
+          ? `還有 ${hiddenCount}${nextCursor ? "+" : ""} 筆較早紀錄，點「歷史紀錄」查看`
+          : "點「歷史紀錄」查看較早紀錄";
+        moreNote.hidden = false;
+      } else {
+        moreNote.hidden = true;
+      }
+    }
+
+    if (!visible.length) {
       grid.hidden = true;
       grid.replaceChildren();
       if ($("fileEmpty")) $("fileEmpty").hidden = false;
@@ -1816,17 +2064,17 @@
     grid.hidden = false;
     syncFileColsUI();
 
-    const activeCount = jobsList.filter(j => j.status === "running" || j.status === "uploading" || j.status === "cancelling").length;
-    const queuedCount = jobsList.filter(j => j.status === "queued").length;
-    const doneCount = jobsList.filter(j => j.status === "completed" || j.status === "completed_with_errors").length;
+    const activeCount = visible.filter(j => j.status === "running" || j.status === "uploading" || j.status === "cancelling").length;
+    const queuedCount = visible.filter(j => j.status === "queued").length;
+    const doneCount = visible.filter(j => j.status === "completed" || j.status === "completed_with_errors").length;
     const badgeParts = [];
     if (activeCount) badgeParts.push(`處理中 ${activeCount}`);
     if (queuedCount) badgeParts.push(`排隊 ${queuedCount}`);
     if (doneCount) badgeParts.push(`完成 ${doneCount}`);
-    write("fileJobBadge", badgeParts.join(" · ") || `${jobsList.length} 筆`);
+    write("fileJobBadge", badgeParts.join(" · ") || `${visible.length} 筆`);
 
     const orderedCards = [];
-    for (const job of jobsList) {
+    for (const job of visible) {
       let rec = jobCardCache.get(job.id);
       if (!rec) {
         rec = _createJobCardRecord(job.id);
@@ -1861,7 +2109,7 @@
     const reqInstanceId = lastInstanceId;
     jobsFetchInFlight = true;
     try {
-      const data = await kernel.listJobs({ archived: showArchived, cursor: cursors[cursors.length - 1] });
+      const data = await kernel.listJobs({ archived: historyOpen && showArchived, cursor: historyOpen ? cursors[cursors.length - 1] : null, q: historyOpen ? histQuery : "" });
       if (!isCurrentJob(generation, data)) return;
       if (seq !== jobsFetchSeq || !available() || (reqInstanceId && lastInstanceId && reqInstanceId !== lastInstanceId)) return;
       recoveredJobs = true;
@@ -2025,7 +2273,10 @@
     const remaining = batch.slice();
     const generation = jobGeneration;
     uploadRemaining = remaining;
+    historyOpen = false;
     showArchived = false;
+    histQuery = "";
+    if ($("fileHistSearch")) $("fileHistSearch").value = "";
     cursors.length = 1;
     pickedFiles = [];
     pickedFile = null;
@@ -2144,11 +2395,46 @@
     }
   };
 
-  $("fileHistory").onclick = () => {
-    showArchived = !showArchived;
+  function openHistoryView() {
+    historyOpen = true;
     cursors.length = 1;
+    renderJobGrid();
+    return refreshJobsNow();
+  }
+  $("fileHistory").onclick = () => {
+    historyOpen = !historyOpen;
+    if (!historyOpen) {
+      showArchived = false;
+      histQuery = "";
+      if ($("fileHistSearch")) $("fileHistSearch").value = "";
+    }
+    cursors.length = 1;
+    renderJobGrid();
     return refreshJobsNow();
   };
+  if ($("fileQueueMore")) $("fileQueueMore").onclick = openHistoryView;
+  if ($("fileHistAll")) {
+    $("fileHistAll").onclick = () => {
+      showArchived = false;
+      cursors.length = 1;
+      return refreshJobsNow();
+    };
+  }
+  if ($("fileShowArchived")) {
+    $("fileShowArchived").onclick = () => {
+      showArchived = true;
+      cursors.length = 1;
+      return refreshJobsNow();
+    };
+  }
+  if ($("fileHistSearch")) {
+    $("fileHistSearch").addEventListener("input", () => {
+      histQuery = $("fileHistSearch").value.trim();
+      cursors.length = 1;
+      if (histSearchTimer) clearTimeout(histSearchTimer);
+      histSearchTimer = setTimeout(() => { histSearchTimer = null; refreshJobsNow(); }, 200);
+    });
+  }
   $("filePrev").onclick = () => {
     if (cursors.length > 1) cursors.pop();
     return refreshJobsNow();
@@ -2378,7 +2664,7 @@
       const serverHasJob = !!(snapshot?.job && ACTIVE_JOB_STATUSES.has(snapshot.job.status)) || snapshot?.translator?.busy_mode === "job";
       const localHasJob = _hasActiveServerJobs() || !!(activeJob && ACTIVE_JOB_STATUSES.has(activeJob.status));
       const idMismatch = Boolean(snapshot?.job?.id && activeJob?.id && snapshot.job.id !== activeJob.id);
-      const firstPage = !showArchived && cursors.length === 1;
+      const firstPage = !historyOpen && !showArchived && cursors.length === 1;
       if ((!recoveredJobs || (firstPage && (serverHasJob !== localHasJob || idMismatch))) && !jobsFetchInFlight) {
         maybeRecoverActiveJob(true);
       } else if (!syncedOverlayPrefs) {
@@ -2431,6 +2717,11 @@
       }
     }
   };
+  if ($("headerStopLive")) {
+    $("headerStopLive").onclick = () => {
+      if (active() && !$("start").disabled) $("start").onclick();
+    };
+  }
   if ($("showOverlayBtn")) {
     $("showOverlayBtn").onclick = async () => {
       if (file) return toast("離線預覽無法呼叫桌面浮窗");

@@ -405,7 +405,9 @@ async function testR3_3_TimeoutReconcileStatusClassification() {
     h.getEl("fileInput").files = [{ name: "t.srt", size: 100, lastModified: 1 }];
     h.getEl("fileInput").onchange();
     await h.getEl("fileStart").onclick();
-    const retained = h.getEl("filePickedName").textContent === "t.srt" && !h.getEl("filePicked").hidden;
+    const listEl = h.getEl("filePickedList");
+    const retained = !listEl.hidden && h.getEl("filePicked").hidden &&
+      listEl.children.length === 1 && listEl.children[0].children[0].textContent === "t.srt";
     assert.strictEqual(retained, c.expectRetained, `seq=${c.seq}: expected retained=${c.expectRetained}, got ${retained}`);
     if (c.seq.length > 1) {
       assert.ok(pollIdx >= c.seq.length, `seq=${c.seq}: expected at least ${c.seq.length} reconcile polls, got ${pollIdx}`);

@@ -318,9 +318,10 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
       const qs = new URLSearchParams(params);
       return requestBinary("/v1/jobs?" + qs.toString(), file, opts);
     },
-    listJobs: ({ archived = false, cursor } = {}) => {
+    listJobs: ({ archived = false, cursor, q } = {}) => {
       const qs = new URLSearchParams({ archived: String(archived) });
       if (cursor) qs.set("cursor", cursor);
+      if (q) qs.set("q", q);
       return requestJson("/v1/jobs?" + qs, { timeoutMs: 6000 });
     },
     jobByRequest: id => requestJson("/v1/jobs/by-request/" + encodeURIComponent(id)),

@@ -229,7 +229,21 @@ dd { margin:0; text-align:right }
 .tr-toggle { display:flex; align-items:center; gap:6px; cursor:pointer; user-select:none }
 .tr-meta { font-size:13px; color:var(--muted) }
 .tr-hint { padding:9px 12px; border-radius:8px; background:#fff5ec; border:1px solid #efdaca; color:#91391d; font-size:13px }
-.tr-lines { display:flex; flex-direction:column; gap:10px; max-height:420px; overflow:auto }
+.tr-lines { display:flex; flex-direction:column; gap:10px; max-height:420px; overflow:auto; transition:opacity .15s ease }
+.tr-lines.stale { opacity:.45 }
+.tr-line.retranslating { opacity:.55 }
+.tr-prev-note { padding:7px 10px; border-radius:7px; background:#f4f6f8; border:1px solid var(--line); color:#505862; font-size:12px }
+.tr-prev-note.err { background:#fff5ec; border-color:#efdaca; color:#91391d }
+#headerStopLive {
+  min-height:32px; height:32px; padding:0 11px; gap:6px; font-size:13px; font-weight:600;
+  background:#fef2f2; color:#b91c1c; border:1px solid #fecaca; border-radius:999px; white-space:nowrap;
+}
+#headerStopLive:hover:not(:disabled) { background:#fee2e2; border-color:#fca5a5 }
+.live-dot-mini {
+  width:8px; height:8px; border-radius:50%; background:#dc2626; flex:none;
+  animation:ptPulse 1.4s ease-in-out infinite;
+}
+@keyframes ptPulse { 0%,100% { opacity:1 } 50% { opacity:.35 } }
 .tr-line { border:1px solid var(--line); border-radius:9px; padding:10px 12px; background:#fafbfc; display:flex; flex-direction:column; gap:4px }
 .tr-line-ja { font:13px/1.5 "Yu Gothic UI","Meiryo",sans-serif; color:#565f69; overflow-wrap:anywhere }
 .tr-line-zh { font-size:15px; line-height:1.55; color:var(--ink); overflow-wrap:anywhere }
@@ -332,7 +346,52 @@ details.adv-box dl { margin:0; font-size:13px }
   min-height:28px; height:28px; padding:0 9px; font-size:12px; font-weight:600;
   border:1px solid #dce0e4; border-radius:6px; background:white; color:var(--ink);
 }
+.job-dl-btn.primary-dl { background:#1f2937; color:white; border-color:#1f2937 }
+.job-dl-btn.primary-dl:hover:not(:disabled) { background:#111827; border-color:#111827 }
 .job-dl-btn:hover:not(:disabled) { background:#eef0f2; border-color:#c4cad1 }
+.fmt-dd { position:relative; display:inline-flex }
+.fmt-toggle {
+  min-height:28px; height:28px; padding:0 8px; font-size:12px; font-weight:500;
+  border:1px solid #dce0e4; border-radius:6px; background:white; color:#49525c; gap:4px;
+}
+.fmt-toggle:hover:not(:disabled) { background:#eef0f2; color:var(--ink) }
+.fmt-menu {
+  position:absolute; top:calc(100% + 4px); left:0; min-width:132px; z-index:30;
+  background:white; border:1px solid #dce0e4; border-radius:8px; padding:4px;
+  box-shadow:0 8px 24px #1823311f; display:flex; flex-direction:column; gap:2px;
+}
+.fmt-menu.align-right { left:auto; right:0 }
+.fmt-menu button {
+  width:100%; justify-content:flex-start; min-height:30px; height:30px; padding:0 10px;
+  font-size:12px; border-radius:6px; color:var(--ink); white-space:nowrap;
+}
+.fmt-menu button:hover:not(:disabled) { background:#f3f4f6 }
+.queue-more-note {
+  margin-top:4px; padding:8px 12px; width:100%; font-size:12px; color:var(--muted);
+  border:1px dashed var(--line); border-radius:8px; background:#fafbfc; justify-content:center;
+}
+.queue-more-note:hover { color:var(--ink); background:#f3f4f6 }
+.history-panel { display:flex; flex-direction:column; gap:10px }
+.history-toolbar { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap }
+.history-search {
+  flex:1; min-width:140px; height:30px; border:1px solid #dce0e4; border-radius:7px;
+  padding:0 10px; font-size:13px; background:white; color:var(--ink);
+}
+.history-list { display:flex; flex-direction:column; border:1px solid var(--line); border-radius:10px; background:white }
+.history-row {
+  display:flex; align-items:center; justify-content:space-between; gap:12px;
+  padding:10px 12px; border-top:1px solid var(--line); min-width:0;
+}
+.history-row:first-child { border-top:none }
+.history-row:hover { background:#fafbfc }
+.history-row-main { min-width:0; flex:1; display:flex; flex-direction:column; gap:2px }
+.history-row-title { font-size:13px; font-weight:600; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.history-row-meta { font-size:12px; color:var(--muted); overflow-wrap:anywhere }
+.history-row-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; flex:none; justify-content:flex-end }
+@media(max-width:640px) {
+  .history-row { flex-direction:column; align-items:stretch; gap:8px }
+  .history-row-actions { justify-content:flex-start }
+}
 .job-card-actions { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap }
 .job-chev { min-height:28px; height:28px; padding:0 9px; font-size:12px; color:#49525c; gap:4px }
 .job-chev svg { width:14px; height:14px; transition:transform .16s ease }
@@ -423,6 +482,7 @@ details.adv-box dl { margin:0; font-size:13px }
       </nav>
     </div>
     <div class="row">
+      <button id="headerStopLive" class="outline" type="button" hidden><span class="live-dot-mini" aria-hidden="true"></span><span id="headerStopLiveText">停止收音</span></button>
       <button id="connection" class="dot" title="查看系統診斷" aria-haspopup="dialog"><span id="connectionText">尚未連線</span></button>
       <button id="showOverlayBtn" class="outline" type="button" title="顯示桌面字幕浮窗">顯示浮窗</button>
       <button id="openProviders" class="outline" type="button" aria-haspopup="dialog">模型設定</button>
@@ -587,6 +647,7 @@ details.adv-box dl { margin:0; font-size:13px }
         </div>
       </div>
       <div id="trError" class="tr-hint" hidden></div>
+      <div id="trPrevNote" class="tr-prev-note" hidden></div>
       <div id="trLines" class="tr-lines">
         <div class="gloss-empty">在左側貼上日文後按「開始翻譯」即可查看逐句結果，每句皆可單獨重譯。</div>
       </div>
@@ -601,8 +662,8 @@ details.adv-box dl { margin:0; font-size:13px }
       <div id="fileBusyHint" class="tr-hint" hidden></div>
       <div id="fileDrop" class="dropzone" tabindex="0" role="button" aria-label="拖放或點擊多選檔案">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
-        <strong>拖放一個或多個檔案至此，或點擊多選</strong>
-        <span>支援批次自動排隊：MP3、WAV、MP4、MKV、SRT、VTT、LRC、TXT</span>
+        <strong>新增檔案（拖放或點擊選擇）</strong>
+        <span>支援 MP3、WAV、MP4、MKV、SRT、VTT、LRC、TXT · 可繼續加入並依序排隊</span>
       </div>
       <input id="fileInput" type="file" multiple accept=".mp3,.wav,.mp4,.mkv,.txt,.srt,.vtt,.lrc" hidden>
       <div id="filePicked" class="file-picked" hidden>
@@ -646,25 +707,35 @@ details.adv-box dl { margin:0; font-size:13px }
     <div class="panel tr-pane">
       <div class="row spread" style="flex-wrap:wrap;gap:8px">
         <div class="row" style="gap:10px">
-          <h2>任務佇列與成品</h2>
+          <h2 id="filePanelTitle">目前任務</h2>
           <span id="fileJobBadge" class="tr-meta">待機</span>
         </div>
         <div class="row" style="gap:6px;flex-wrap:wrap">
-          <div class="seg-group" role="group" aria-label="預覽版面欄數">
-            <button id="fileCols1" class="seg-btn" type="button" aria-pressed="false">1 格</button>
-            <button id="fileCols2" class="seg-btn" type="button" aria-pressed="true">2 格</button>
-          </div>
-          <button id="fileSaveAllDir" class="outline" type="button" style="min-height:30px;height:30px;font-size:12px" hidden>儲存本頁成品</button>
-          <button id="fileHistory" class="outline job-action" type="button" aria-pressed="false">已封存</button>
           <button id="filePauseAll" class="outline job-action" type="button" hidden>全部暫停</button>
-          <button id="fileCancelAll" class="outline" type="button" style="min-height:30px;height:30px;font-size:12px" hidden>全部取消</button>
+          <button id="fileCancelAll" class="outline" type="button" style="min-height:28px;height:28px;font-size:12px" hidden>全部取消</button>
+          <button id="fileHistory" class="outline job-action" type="button" aria-pressed="false">歷史紀錄</button>
         </div>
       </div>
-      <div id="fileJobGrid" class="job-grid cols-2" hidden></div>
-      <div id="filePages" class="row" style="justify-content:center;gap:10px" hidden>
-        <button id="filePrev" type="button" class="outline job-action">上一頁</button>
-        <span id="filePageLabel" class="tr-meta"></span>
-        <button id="fileNext" type="button" class="outline job-action">下一頁</button>
+      <div id="fileActiveWrap" style="display:flex;flex-direction:column;gap:10px">
+        <div id="fileJobGrid" class="job-grid" hidden></div>
+        <button id="fileQueueMore" class="queue-more-note" type="button" hidden></button>
+      </div>
+      <div id="fileHistoryPanel" class="history-panel" hidden>
+        <div class="history-toolbar">
+          <div class="seg-group" role="group" aria-label="紀錄篩選">
+            <button id="fileHistAll" class="seg-btn" type="button" aria-pressed="true">全部紀錄</button>
+            <button id="fileShowArchived" class="seg-btn" type="button" aria-pressed="false">已封存</button>
+          </div>
+          <input id="fileHistSearch" class="history-search" type="search" placeholder="搜尋檔名…" aria-label="搜尋歷史紀錄">
+          <button id="fileSaveAllDir" class="outline job-action" type="button" hidden>儲存本頁成品</button>
+        </div>
+        <div id="fileHistoryList" class="history-list" hidden></div>
+        <div id="fileHistoryEmpty" class="gloss-empty" hidden>目前沒有符合的歷史紀錄。</div>
+        <div id="filePages" class="row" style="justify-content:center;gap:10px" hidden>
+          <button id="filePrev" type="button" class="outline job-action">上一頁</button>
+          <span id="filePageLabel" class="tr-meta"></span>
+          <button id="fileNext" type="button" class="outline job-action">下一頁</button>
+        </div>
       </div>
       <div id="fileProgressBox" hidden>
         <div class="row spread" style="margin-bottom:6px;font-size:13px">
@@ -692,7 +763,7 @@ details.adv-box dl { margin:0; font-size:13px }
         </table>
       </div>
       <button id="filePreviewMore" class="outline file-preview-more" type="button" hidden></button>
-      <div id="fileEmpty" class="gloss-empty">匯入一個或多個檔案並按「開始處理」後，系統會自動排隊翻譯；點卡片下箭頭可展開預覽並分別下載或自選資料夾儲存。</div>
+      <div id="fileEmpty" class="gloss-empty">拖放檔案到左側並按「開始處理」後，這裡會顯示目前進度與成品。<br><span class="tr-meta">較早完成的檔案已收在右上角「歷史紀錄」。</span></div>
     </div>
   </section>
 </main>
