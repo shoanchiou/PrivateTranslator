@@ -45,6 +45,7 @@ async def jobs_create(
     expected_endpoint_sig: str | None = Query(None, max_length=512),
     expected_instance_id: str | None = Query(None, max_length=64),
     source_lang: str | None = Query(None, max_length=20),
+    target_lang: str | None = Query(None, max_length=20),
     declared_input_sha256: str | None = Query(None, pattern="^[a-f0-9]{64}$"),
 ):
     ensure_not_shutting_down(request.app)
@@ -83,6 +84,7 @@ async def jobs_create(
             client_request_id=client_request_id,
             expected_endpoint_sig=expected_endpoint_sig,
             source_lang=source_lang,
+            target_lang=target_lang,
             declared_input_sha256=declared_input_sha256,
         )
         if not jobs.store:

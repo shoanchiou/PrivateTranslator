@@ -96,6 +96,8 @@ class JobRecord:
     archived: bool = False
     delete_pending: bool = False
     recoverable: bool = False
+    detected_source_lang: str | None = None
+    asr_engine: str | None = None
     _pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _shutdown_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _publishing: bool = False

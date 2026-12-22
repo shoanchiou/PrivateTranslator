@@ -16,8 +16,13 @@ import numpy as np
 from core import update_config
 from core.asr import ASREngine
 from core.audio import LoopbackCapture
-from core.translator import EndpointMismatchError, Translator, TranslatorBusyError
-from core.vad import AudioSegment, BoundedSegmentQueue, SileroVAD
+from core.languages import (
+    DEFAULT_TARGET_LANG, NEMOTRON_LANGUAGES, SENSEVOICE_LANGUAGES, detect_text_language,
+    normalize_source_language, normalize_target_language,
+)
+from core.providers import ProviderProfile
+from core.translator import EndpointMismatchError, TranslationResult, Translator, TranslatorBusyError
+from core.vad import AudioSegment, BoundedSegmentQueue, FRAME_MS, SAMPLE_RATE, SileroVAD
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +118,19 @@ class _SubscriberQueue:
 
 
 @dataclass(slots=True)
+class _StreamCaption:
+    seq: int
+    id: int
+    start_ms: int
+    latest_text: str = ""
+    previous_translation: str = ""
+    displayed_translation: str = ""
+    last_update: float = 0.0
+    revision: int = 0
+    asr_final: bool = False
+
+
+@dataclass(slots=True)
 class _PendingTranslation:
     caption_id: int
     session_id: int
@@ -121,6 +139,9 @@ class _PendingTranslation:
     ja: str
     last_speech_wall_ts: float
     revision: int = 1
+    source_lang: str = "ja"
+    stream_caption: _StreamCaption | None = None
+    asr_final: bool = True
 
 
 class LivePipeline:
@@ -147,6 +168,13 @@ class LivePipeline:
 
         asr_cfg = cfg["asr"]
         self._language = str(asr_cfg.get("language", "ja"))
+        self._default_language = self._language
+        self._target_language = DEFAULT_TARGET_LANG
+        self._detected_source_lang: str | None = None
+        self._session_profile: ProviderProfile | None = None
+        self._stream_revise = False
+        self._stream_caption: _StreamCaption | None = None
+        self._partial_pending: _PendingTranslation | None = None
         self._beam_size_live = int(asr_cfg.get("beam_size_live", 1))
         self._sensevoice_use_itn = bool(asr_cfg.get("sensevoice_use_itn", True))
         self._nemotron_model_dir = str(asr_cfg.get("nemotron_model_dir") or "")
@@ -275,17 +303,19 @@ class LivePipeline:
         self._nem_pre_roll.clear()
         self._nem_chunk_buf.clear()
         self._nem_has_streamed = False
+        self._stream_caption = None
+        self._partial_pending = None
 
-    def _push_nemotron_chunk(self, seq: int, chunk: np.ndarray) -> bool:
+    def _push_nemotron_chunk(self, seq: int, chunk: np.ndarray, end_ms: int) -> bool:
         with self._stream_ops_lock:
             if len(self._stream_ops) >= self._stream_ops_max or seq in self._nem_dirty_seqs:
                 self._nem_dirty_seqs.add(seq)
                 return False
-            self._stream_ops.append(("chunk", (seq, chunk)))
+            self._stream_ops.append(("chunk", (seq, chunk, end_ms)))
         self._wake_asr_worker()
         return True
 
-    def _flush_nemotron_chunk_buf(self, seq: int) -> bool:
+    def _flush_nemotron_chunk_buf(self, seq: int, end_ms: int) -> bool:
         if not self._nem_chunk_buf:
             return True
         if self._is_nem_seq_dirty(seq):
@@ -293,7 +323,7 @@ class LivePipeline:
             return False
         pcm = np.concatenate(self._nem_chunk_buf) if len(self._nem_chunk_buf) > 1 else self._nem_chunk_buf[0]
         self._nem_chunk_buf.clear()
-        ok = self._push_nemotron_chunk(seq, np.ascontiguousarray(pcm, dtype=np.float32))
+        ok = self._push_nemotron_chunk(seq, np.ascontiguousarray(pcm, dtype=np.float32), end_ms)
         if ok:
             self._nem_has_streamed = True
         return ok
@@ -311,8 +341,7 @@ class LivePipeline:
             engine.warmup()
             engine.reset(self._language)
         else:
-            self.asr._ensure_sensevoice(self._language, use_itn=self._sensevoice_use_itn)
-            self.asr.warmup()
+            self.asr.warmup(language=self._language)
 
     def _transcribe_live_segment(self, seg: AudioSegment, use_streaming_finalize: bool = False) -> str:
         if self._live_asr_engine == "nemotron":
@@ -331,6 +360,67 @@ class LivePipeline:
             beam_size=self._beam_size_live,
             use_itn=self._sensevoice_use_itn,
         )
+
+    def _language_for_caption(self, text: str) -> str:
+        if self._language != "auto":
+            return self._language
+        if self._live_asr_engine == "sensevoice":
+            sensed = self.asr.last_detected_language
+            if sensed in SENSEVOICE_LANGUAGES:
+                return sensed
+        return detect_text_language(text)
+
+    def _caption_message(self, item: _PendingTranslation, state: str, translation: str = "", **fields) -> dict:
+        return {
+            "id": item.caption_id, "session_id": item.session_id, "revision": item.revision,
+            "state": state, "start_ms": item.start_ms, "end_ms": item.end_ms,
+            "ja": item.ja, "zh_tw": translation,
+            "source_lang": self._language, "detected_source_lang": item.source_lang,
+            "target_lang": self._target_language, **fields,
+        }
+
+    def _end_partial(self, seq: int) -> _StreamCaption | None:
+        caption = self._stream_caption
+        if caption is None or caption.seq != seq:
+            return None
+        self._stream_caption = None
+        caption.asr_final = True
+        if self._partial_pending is not None and self._partial_pending.stream_caption is caption:
+            self._partial_pending = None
+        return caption
+
+    def _discard_partial(self, caption: _StreamCaption, run_id: int) -> None:
+        item = _PendingTranslation(caption.id, run_id, caption.start_ms, caption.start_ms, "", 0.0, caption.revision + 1)
+        self._broadcast(self._caption_message(item, "final", discarded=True))
+
+    def _offer_partial(self, seq: int, run_id: int, text: str, end_ms: int, chunk_samples: int) -> None:
+        if not self._stream_revise or run_id != self._run_id or not self._running:
+            return
+        text = (text or "").strip()
+        if len(text) < 3:
+            return
+        now = time.monotonic()
+        current = self._stream_caption
+        if current is not None and current.seq != seq:
+            self._end_partial(current.seq)
+            self._discard_partial(current, run_id)
+            current = None
+        if current is None:
+            self._caption_id += 1
+            current = self._stream_caption = _StreamCaption(seq, self._caption_id, max(0, end_ms - chunk_samples * 1000 // SAMPLE_RATE))
+        if current.latest_text == text or now - current.last_update < 0.45:
+            return
+        current.latest_text = text
+        current.last_update = now
+        current.revision += 1
+        item = _PendingTranslation(
+            current.id, run_id, current.start_ms, end_ms, text, 0.0, current.revision,
+            self._language, current, False,
+        )
+        self._partial_pending = item
+        self._broadcast(self._caption_message(item, "streaming", current.displayed_translation))
+        if self._translate_event is not None:
+            self._translate_event.set()
 
     def subscribe(self) -> _SubscriberQueue:
         q = _SubscriberQueue(maxsize=32)
@@ -358,22 +448,12 @@ class LivePipeline:
             dropped = self._translate_queue.popleft()
             self._translate_dropped += 1
             logger.warning("Translate queue full; dropped oldest pending draft id=%d", dropped.caption_id)
+            dropped.revision += 1
             self._broadcast(
-                {
-                    "id": dropped.caption_id,
-                    "session_id": dropped.session_id,
-                    "revision": dropped.revision + 1,
-                    "state": "final",
-                    "start_ms": dropped.start_ms,
-                    "end_ms": dropped.end_ms,
-                    "ja": dropped.ja,
-                    "zh_tw": dropped.ja,
-                    "ok": False,
-                    "truncated": False,
-                    "error": "翻譯佇列積壓略過",
-                    "provider_id": None,
-                    "used_fallback_provider": False,
-                }
+                self._caption_message(
+                    dropped, "final", dropped.ja, ok=False, truncated=False,
+                    error="翻譯佇列積壓略過", provider_id=None, used_fallback_provider=False,
+                )
             )
         self._translate_queue.append(item)
         if self._translate_event is not None:
@@ -414,12 +494,12 @@ class LivePipeline:
                 self._nem_chunk_buf.append(frame_copy)
                 if seg is None:
                     if len(self._nem_chunk_buf) >= 5:
-                        self._flush_nemotron_chunk_buf(cur_seq)
+                        self._flush_nemotron_chunk_buf(cur_seq, int(timestamp_ms) + FRAME_MS)
                     return
                 # Segment ended: flush remaining tail frames then queue finalize/fallback.
                 use_finalize = not self._is_nem_seq_dirty(cur_seq)
                 if use_finalize:
-                    flushed_ok = self._flush_nemotron_chunk_buf(cur_seq)
+                    flushed_ok = self._flush_nemotron_chunk_buf(cur_seq, int(timestamp_ms) + FRAME_MS)
                     use_finalize = flushed_ok and self._nem_has_streamed and not self._is_nem_seq_dirty(cur_seq)
                 else:
                     self._nem_chunk_buf.clear()
@@ -484,6 +564,9 @@ class LivePipeline:
         self,
         expected_endpoint_sig: str | None = None,
         expected_stop_gen: int | None = None,
+        *,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
     ) -> dict:
         # Capture generation BEFORE waiting on _control_lock so an earlier/concurrent stop cancels cleanly.
         req_gen = self._stop_gen
@@ -509,6 +592,27 @@ class LivePipeline:
             elif live_prof.endpoint_signature() != expected_endpoint_sig:
                 self.translator.release_session(token)
                 raise EndpointMismatchError("即時字幕模型端點已在其他視窗變更，請重新整理後再開始收音")
+            try:
+                lang = normalize_source_language(source_lang, default=self._default_language)
+                target = normalize_target_language(target_lang)
+                supported = NEMOTRON_LANGUAGES if self._live_asr_engine == "nemotron" else SENSEVOICE_LANGUAGES
+                if lang != "auto" and lang not in supported:
+                    raise ValueError("目前辨識引擎不支援此來源語言，請切換辨識引擎或選擇自動偵測")
+                if live_prof.prompt_style == "streamrevise":
+                    if self._live_asr_engine != "nemotron":
+                        raise ValueError("請切換為 Nemotron 3.5 串流再啟用 StreamRevise")
+                    if not live_prof.supports_language(lang, target):
+                        raise ValueError("StreamRevise 試用支援中文、英語及日語")
+                explicit = source_lang is not None or target_lang is not None
+                profile = self.translator.resolve_profile("live", lang, target) if explicit else None
+            except BaseException:
+                self.translator.release_session(token)
+                raise
+            self._language = lang
+            self._target_language = target
+            self._detected_source_lang = None
+            self._session_profile = profile
+            self._stream_revise = live_prof.prompt_style == "streamrevise"
             self._session_token = token
 
             loop = asyncio.get_running_loop()
@@ -543,7 +647,10 @@ class LivePipeline:
                     logger.info("Live start canceled cleanly during ASR warmup")
                     return {**self.get_status(), "cancelled": True}
 
-                await self.translator.warmup_live()
+                if profile is None:
+                    await self.translator.warmup_live()
+                else:
+                    await self.translator.warmup_live(profile=profile, source_lang=lang, target_lang=target)
                 if self._stop_gen != start_gen or run_id != self._run_id:
                     await self.translator.release_live_session(token)
                     self._session_token = None
@@ -691,6 +798,7 @@ class LivePipeline:
 
         while run_id == self._run_id and self._running:
             seg: AudioSegment | None = None
+            seg_seq: int | None = None
             use_streaming_finalize = False
 
             if self._live_asr_engine == "nemotron":
@@ -703,6 +811,9 @@ class LivePipeline:
                         continue
                 kind, payload = op
                 if kind == "reset":
+                    caption = self._end_partial(payload)
+                    if caption is not None:
+                        self._discard_partial(caption, run_id)
                     try:
                         engine = self._ensure_streaming_asr()
                         if engine is not None:
@@ -713,18 +824,19 @@ class LivePipeline:
                         logger.warning("Nemotron reset error: %r", exc)
                     continue
                 if kind == "chunk":
-                    seq, chunk_pcm = payload  # type: ignore[misc]
+                    seq, chunk_pcm, end_ms = payload  # type: ignore[misc]
                     if self._is_nem_seq_dirty(seq):
                         continue
                     try:
                         engine = self._ensure_streaming_asr()
                         if engine is not None:
-                            await loop.run_in_executor(
+                            partial = await loop.run_in_executor(
                                 self._asr_executor,
                                 engine.accept_pcm,
                                 chunk_pcm,
                                 self._language,
                             )
+                            self._offer_partial(seq, run_id, partial, end_ms, chunk_pcm.size)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
@@ -764,92 +876,110 @@ class LivePipeline:
             except Exception as exc:
                 self._error = f"ASR error: {exc}"
                 logger.exception("ASR failed on live segment: %r", exc)
+                caption = self._end_partial(seg_seq) if seg_seq is not None else None
+                if caption is not None:
+                    self._discard_partial(caption, run_id)
                 continue
 
             if run_id != self._run_id or not self._running:
                 break
 
             ja = (ja or "").strip()
+            caption = self._end_partial(seg_seq) if seg_seq is not None else None
             if not ja:
+                if caption is not None:
+                    self._discard_partial(caption, run_id)
                 continue
-
-            self._caption_id += 1
-            cid = self._caption_id
-            draft_msg = {
-                "id": cid,
-                "session_id": run_id,
-                "revision": 1,
-                "state": "draft",
-                "start_ms": seg.start_ms,
-                "end_ms": seg.end_ms,
-                "ja": ja,
-                "zh_tw": "",
-            }
-            self._broadcast(draft_msg)
-            self._enqueue_translation(
-                _PendingTranslation(
-                    caption_id=cid,
-                    session_id=run_id,
-                    start_ms=seg.start_ms,
-                    end_ms=seg.end_ms,
-                    ja=ja,
-                    last_speech_wall_ts=seg.last_speech_wall_ts,
-                    revision=1,
-                )
+            source = await loop.run_in_executor(self._asr_executor, self._language_for_caption, ja)
+            if run_id != self._run_id or not self._running:
+                break
+            self._detected_source_lang = source if source != "auto" else None
+            if caption is None:
+                self._caption_id += 1
+            item = _PendingTranslation(
+                caption_id=caption.id if caption is not None else self._caption_id,
+                session_id=run_id,
+                start_ms=seg.start_ms,
+                end_ms=seg.end_ms,
+                ja=ja,
+                last_speech_wall_ts=seg.last_speech_wall_ts,
+                revision=caption.revision + 1 if caption is not None else 1,
+                source_lang=source,
+                stream_caption=caption,
             )
+            self._broadcast(self._caption_message(item, "draft", caption.displayed_translation if caption else ""))
+            self._enqueue_translation(item)
 
     async def _translate_worker(self, run_id: int) -> None:
         evt = self._translate_event
         assert evt is not None
 
         while run_id == self._run_id and self._running:
-            if not self._translate_queue:
+            if not self._translate_queue and self._partial_pending is None:
                 evt.clear()
-                if not self._translate_queue:
+                if not self._translate_queue and self._partial_pending is None:
                     await evt.wait()
                     continue
-            item = self._translate_queue.popleft()
+            if self._translate_queue:
+                item = self._translate_queue.popleft()
+            else:
+                item, self._partial_pending = self._partial_pending, None
+                assert item is not None
             if run_id != self._run_id or not self._running:
                 break
 
-            rev = item.revision
+            caption = item.stream_caption
+            if not item.asr_final and (caption is None or caption.asr_final):
+                continue
             first_emit_wall: float | None = None
 
             def _on_partial(partial_zh: str) -> None:
-                nonlocal rev, first_emit_wall
+                nonlocal first_emit_wall
                 if run_id != self._run_id or not self._running:
                     return
                 if not partial_zh:
                     return
                 if first_emit_wall is None:
                     first_emit_wall = time.perf_counter()
-                rev += 1
-                self._broadcast(
-                    {
-                        "id": item.caption_id,
-                        "session_id": item.session_id,
-                        "revision": rev,
-                        "state": "streaming",
-                        "start_ms": item.start_ms,
-                        "end_ms": item.end_ms,
-                        "ja": item.ja,
-                        "zh_tw": partial_zh,
-                    }
-                )
+                item.revision += 1
+                self._broadcast(self._caption_message(item, "streaming", partial_zh))
 
-            res = await self.translator.translate_live(
-                item.ja,
-                history=list(self._history),
-                on_partial=_on_partial,
-            )
+            profile = self._session_profile
+            translate_args = {}
+            if profile is not None or self._stream_revise:
+                translate_args = {
+                    "profile": profile, "source_lang": item.source_lang, "target_lang": self._target_language,
+                    "previous_translation": caption.previous_translation if caption is not None else "",
+                    "final": item.asr_final,
+                }
+            if self._stream_revise and item.source_lang not in ("auto", "zh", "en", "ja"):
+                res = TranslationResult(
+                    zh_tw=item.ja, zh_raw="", ok=False, fallback_to_source=True, elapsed_ms=0.0,
+                    error="StreamRevise 試用支援中文、英語及日語",
+                )
+            else:
+                res = await self.translator.translate_live(
+                    item.ja,
+                    history=list(self._history),
+                    on_partial=_on_partial if item.asr_final else None,
+                    **translate_args,
+                )
+            if run_id != self._run_id or not self._running:
+                break
+            if not item.asr_final:
+                if caption is not None and res.ok and res.zh_raw and not res.truncated:
+                    caption.previous_translation = res.zh_raw
+                    caption.displayed_translation = res.zh_tw
+                    if not caption.asr_final and caption.latest_text == item.ja:
+                        caption.revision += 1
+                        item.revision = caption.revision
+                        self._broadcast(self._caption_message(item, "streaming", res.zh_tw))
+                continue
             final_wall = time.perf_counter()
             self._last_translate_ms = round(res.elapsed_ms, 1)
             self._last_translate_fallback = bool(res.fallback_to_source)
             self._last_provider_id = res.provider_id
             self._last_used_fallback_provider = bool(res.used_fallback_provider)
-
-            if run_id != self._run_id or not self._running:
-                break
 
             if item.last_speech_wall_ts > 0.0:
                 ttft_anchor = first_emit_wall if first_emit_wall is not None else final_wall
@@ -863,23 +993,12 @@ class LivePipeline:
             elif res.fallback_to_source and res.error:
                 self._error = f"翻譯失敗: {res.error[:120]}"
 
-            rev += 1
+            item.revision += 1
             self._broadcast(
-                {
-                    "id": item.caption_id,
-                    "session_id": item.session_id,
-                    "revision": rev,
-                    "state": "final",
-                    "start_ms": item.start_ms,
-                    "end_ms": item.end_ms,
-                    "ja": item.ja,
-                    "zh_tw": res.zh_tw,
-                    "ok": bool(res.ok),
-                    "truncated": bool(res.truncated),
-                    "error": res.error,
-                    "provider_id": res.provider_id,
-                    "used_fallback_provider": bool(res.used_fallback_provider),
-                }
+                self._caption_message(
+                    item, "final", res.zh_tw, ok=bool(res.ok), truncated=bool(res.truncated),
+                    error=res.error, provider_id=res.provider_id, used_fallback_provider=bool(res.used_fallback_provider),
+                )
             )
 
     def get_status(self) -> dict:
@@ -892,6 +1011,10 @@ class LivePipeline:
             "starting": self._starting,
             "stop_generation": self._stop_gen,
             "asr_engine": self._live_asr_engine,
+            "source_lang": self._language,
+            "target_lang": self._target_language,
+            "detected_source_lang": self._detected_source_lang,
+            "language_selection": self._session_profile is not None,
             "nemotron_available": self.nemotron_available(),
             "device_name": self._device_name,
             "level": round(level, 4),

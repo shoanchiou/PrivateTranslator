@@ -204,6 +204,34 @@ async function uxAndHistoryView() {
   assert.strictEqual(h.getEl("trPrevNote").hidden, true);
 }
 
+async function retryOlderJobFromHistory() {
+  let retried = false;
+  const recent = [1, 2, 3].map(i => job({ id: "recent" + i, status: "completed" }));
+  const h = makeHarness({ kernelOverrides: {
+    listJobs: async () => {
+      const older = job({ id: "older", filename: "older.srt", can_resume: false,
+        status: retried ? "running" : "completed_with_errors", can_retry_failed: !retried });
+      return { instance_id: "A", jobs: retried ? [older, ...recent] : [...recent, older] };
+    },
+    jobCompatibility: async () => ({ instance_id: "A", compatible: true }),
+    changeJob: async (id, action) => {
+      assert.deepStrictEqual([id, action], ["older", "retry-failed"]);
+      retried = true;
+      return { instance_id: "A" };
+    }
+  } });
+  h.bringOnline(health("A"));
+  await flush();
+  assert.strictEqual(h.getEl("fileJobGrid").children.length, 3);
+  await h.getEl("fileHistory").onclick();
+  const actions = h.getEl("fileHistoryList").children[3].children[1];
+  await actions.children.find(el => el.textContent === "僅重試失敗").onclick();
+  assert.ok(retried);
+  assert.strictEqual(h.getEl("fileHistoryPanel").hidden, true);
+  assert.strictEqual(h.getEl("fileJobGrid").children.length, 4);
+  assert.strictEqual(card(h).children[0].children[0].textContent, "older.srt");
+}
+
 async function credentialsFollowInstance() {
   const sent = [];
   let id = "A";
@@ -237,6 +265,7 @@ async function credentialsFollowInstance() {
   await exactReconcile();
   await pagesAndRevisions();
   await uxAndHistoryView();
+  await retryOlderJobFromHistory();
   await credentialsFollowInstance();
   console.log("PASS Jobs UI confirmations, instance guards, exact reconcile, previews, paging, UX fixes, history view and pinned downloads");
 })().catch(err => { console.error(err); process.exitCode = 1; });

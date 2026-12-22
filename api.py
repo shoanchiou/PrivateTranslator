@@ -19,9 +19,11 @@ from fastapi.staticfiles import StaticFiles
 
 from core import ensure_local_files, load_config, load_glossary, save_glossary, update_config
 from core.asr import ASREngine
+from core.defaults import MULTILINGUAL_LOCAL_PROFILES
 from core.gpu import get_gpu_telemetry_async
 from core.jobs import JobManager
 from core.job_models import JobError
+from core.languages import language_options, normalize_source_language, normalize_target_language
 from core.live import LivePipeline
 from core.translator import (
     EndpointMismatchError,
@@ -146,6 +148,9 @@ def create_app() -> FastAPI:
         cfg = load_config()
         asr_cfg = cfg["asr"]
         tr_cfg = cfg["translator"]
+        profiles = tr_cfg["profiles"]
+        existing_profile_ids = {profile.get("id") for profile in profiles}
+        profiles = profiles + [p for p in MULTILINGUAL_LOCAL_PROFILES if p["id"] not in existing_profile_ids]
 
         asr = ASREngine(
             model_path=asr_cfg["model_path"],
@@ -171,7 +176,7 @@ def create_app() -> FastAPI:
             timeout_sec=float(tr_cfg["timeout_sec"]),
             opencc_config=str(tr_cfg["opencc_config"]),
             keep_alive=str(tr_cfg["keep_alive"]),
-            profiles=tr_cfg["profiles"],
+            profiles=profiles,
             live_profile=str(tr_cfg["live_profile"]),
             quality_profile=str(tr_cfg["quality_profile"]),
             allow_insecure_local_remote=bool(tr_cfg["allow_insecure_local_remote"]),
@@ -269,6 +274,7 @@ def create_app() -> FastAPI:
                 "vad_ok": bool(vad_path and os.path.isfile(vad_path)),
             },
             "asr": asr_status,
+            "languages": language_options(),
             "translator": tr_status,
             "live": live.get_status(),
             "job": jobs.get_active_summary(),
@@ -402,12 +408,16 @@ def create_app() -> FastAPI:
 
     # --- M1 Live Routes ---
 
+    def _live_status_response(status: dict) -> dict:
+        return {**status, "instance_id": getattr(app.state, "instance_id", "")}
+
     @app.post("/v1/live/start")
     async def live_start(request: Request):
         _ensure_not_shutting_down()
         expected_endpoint_sig: str | None = None
         expected_stop_gen: int | None = None
         expected_instance_id: str | None = None
+        language_args = {}
         parsed = await _read_json_body(request, max_bytes=4096, allow_empty=True)
         if parsed is not None:
             if not isinstance(parsed, dict):
@@ -425,16 +435,27 @@ def create_app() -> FastAPI:
                 if not isinstance(parsed["expected_instance_id"], str):
                     raise HTTPException(status_code=400, detail="expected_instance_id 必須是字串")
                 expected_instance_id = parsed["expected_instance_id"]
+            try:
+                if parsed.get("source_lang") is not None:
+                    language_args["source_lang"] = normalize_source_language(parsed["source_lang"])
+                if parsed.get("target_lang") is not None:
+                    language_args["target_lang"] = normalize_target_language(parsed["target_lang"])
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         if expected_instance_id is not None:
             current_inst = str(getattr(app.state, "instance_id", ""))
             if current_inst and expected_instance_id != current_inst:
                 raise HTTPException(status_code=409, detail="後端服務已重新啟動，請重新確認目前模型後再開始收音")
         live: LivePipeline = app.state.live
         try:
-            return await live.start(
+            status = await live.start(
                 expected_endpoint_sig=expected_endpoint_sig,
                 expected_stop_gen=expected_stop_gen,
+                **language_args,
             )
+            return _live_status_response(status)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except (TranslatorBusyError, EndpointMismatchError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ModelSwitchError as exc:
@@ -445,12 +466,12 @@ def create_app() -> FastAPI:
     @app.post("/v1/live/stop")
     async def live_stop():
         live: LivePipeline = app.state.live
-        return await live.stop()
+        return _live_status_response(await live.stop())
 
     @app.get("/v1/live/status")
     async def live_status():
         live: LivePipeline = app.state.live
-        return live.get_status()
+        return _live_status_response(live.get_status())
 
     @app.post("/v1/live/engine")
     async def live_set_engine(request: Request):
@@ -460,7 +481,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail="請求必須包含 engine 字串欄位")
         live: LivePipeline = app.state.live
         try:
-            return await live.set_asr_engine(body["engine"])
+            return _live_status_response(await live.set_asr_engine(body["engine"]))
         except TranslatorBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
@@ -571,19 +592,6 @@ def create_app() -> FastAPI:
         if not isinstance(use_glossary, bool):
             raise HTTPException(status_code=400, detail="use_glossary 必須是布林值")
 
-        source_lang = body.get("source_lang")
-        eff_source_lang = "ja"
-        if source_lang is not None:
-            if not isinstance(source_lang, str):
-                raise HTTPException(status_code=400, detail="source_lang 必須是字串")
-            sl = source_lang.strip().lower()
-            prof = translator.get_profile_for_mode(mode if mode in ("live", "quality") else "quality")
-            allowed = ("ja", "ja-jp", "jp", "auto", "en", "ko", "zh") if prof.prompt_style == "general" else ("ja", "ja-jp", "jp")
-            if sl not in allowed:
-                hint = "若要翻譯非日語，請先於「模型設定 → 進階設定」切換提示詞風格為「通用多語」" if prof.prompt_style != "general" else "不支援的來源語言"
-                raise HTTPException(status_code=400, detail=hint)
-            eff_source_lang = sl
-
         expected_endpoint_sig = body.get("expected_endpoint_sig")
         if expected_endpoint_sig is not None and not isinstance(expected_endpoint_sig, str):
             raise HTTPException(status_code=400, detail="expected_endpoint_sig 必須是字串")
@@ -592,14 +600,19 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail="context 必須是陣列")
 
         try:
+            source_lang = normalize_source_language(body.get("source_lang"), default="ja")
+            language_args = {}
+            if body.get("target_lang") is not None:
+                language_args["target_lang"] = normalize_target_language(body["target_lang"])
             return await translator.translate_text(
                 text=text,
                 mode=mode,
                 context=context,
                 use_glossary=use_glossary,
                 is_disconnected=request.is_disconnected,
-                source_lang=eff_source_lang,
+                source_lang=source_lang,
                 expected_endpoint_sig=expected_endpoint_sig,
+                **language_args,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

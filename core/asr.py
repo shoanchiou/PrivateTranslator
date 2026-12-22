@@ -161,6 +161,7 @@ class ASREngine:
         self._warmed_up = False
         self._last_backend: str = "sensevoice"
         self._last_error: str | None = None
+        self.last_detected_language: str | None = None
 
     @property
     def loaded(self) -> bool:
@@ -239,14 +240,15 @@ class ASREngine:
     def load(self) -> None:
         self._ensure_sensevoice(self.default_language)
 
-    def warmup(self) -> None:
+    def warmup(self, language: str | None = None) -> None:
         """Load live SenseVoice recognizer once and run a short silent pass."""
+        lang = language or self.default_language
+        self._ensure_sensevoice(lang)
         if self._warmed_up and self._sv_recognizer is not None:
             return
-        self.load()
         dummy = np.zeros(SAMPLE_RATE, dtype=np.float32)
         try:
-            self.transcribe_pcm(dummy, language=self.default_language, beam_size=1)
+            self.transcribe_pcm(dummy, language=lang, beam_size=1)
             self._warmed_up = True
         except Exception as exc:
             logger.warning("ASR warmup pass warning: %r", exc)
@@ -259,6 +261,7 @@ class ASREngine:
         use_itn: bool | None = None,
     ) -> str:
         """Transcribe a 16 kHz mono float32 segment into cleaned source text."""
+        self.last_detected_language = None
         audio = np.asarray(pcm_16k, dtype=np.float32).reshape(-1)
         if audio.size < MIN_AUDIO_SAMPLES:
             return ""
@@ -283,7 +286,9 @@ class ASREngine:
                 stream = recognizer.create_stream()
                 stream.accept_waveform(SAMPLE_RATE, audio)
                 recognizer.decode_stream(stream)
-                raw_text = str(stream.result.text or "")
+                result = stream.result
+                raw_text = str(result.text or "")
+                self.last_detected_language = str(getattr(result, "lang", "") or "").strip("<|> ").lower() or None
                 self._last_error = None
             except Exception as exc:
                 self._last_error = repr(exc)

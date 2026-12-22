@@ -12,6 +12,7 @@ from typing import Any
 
 from core.job_files import digest, durable_write, safe_path
 from core.job_models import PREVIEW_LIMIT, JobRecord
+from core.languages import DEFAULT_TARGET_LANG, language_name, normalize_target_language
 from core.media import MediaCancelledError
 from core.subtitles import SubtitleDocument, render_document
 
@@ -49,44 +50,53 @@ def build_export_specs(
     stem: str,
     *,
     primary_only: bool = False,
+    target_lang: str = DEFAULT_TARGET_LANG,
 ) -> list[tuple[str, str, str, str, str]]:
     # (key, label, download_filename, format, mode)
     if doc.source_format == "txt":
         if primary_only:
             return [("txt_bilingual", "雙語 TXT", f"{stem}.bilingual.txt", "txt", "bilingual")]
         return [
-            ("txt_zh", "繁中 TXT", f"{stem}.zh_tw.txt", "txt", "translation"),
+            _translation_spec(stem, "txt", target_lang),
             ("txt_bilingual", "雙語 TXT", f"{stem}.bilingual.txt", "txt", "bilingual"),
         ]
     if primary_only:
         return [("srt_bilingual", "雙語 SRT", f"{stem}.bilingual.srt", "srt", "bilingual")]
     return [
-        ("srt_zh", "繁中 SRT", f"{stem}.zh_tw.srt", "srt", "translation"),
+        _translation_spec(stem, "srt", target_lang),
         ("srt_bilingual", "雙語 SRT", f"{stem}.bilingual.srt", "srt", "bilingual"),
-        ("txt_zh", "繁中 TXT", f"{stem}.zh_tw.txt", "txt", "translation"),
+        _translation_spec(stem, "txt", target_lang),
         ("txt_bilingual", "雙語 TXT", f"{stem}.bilingual.txt", "txt", "bilingual"),
-        ("lrc_zh", "繁中 LRC", f"{stem}.zh_tw.lrc", "lrc", "translation"),
+        _translation_spec(stem, "lrc", target_lang),
         ("lrc_bilingual", "雙語 LRC", f"{stem}.bilingual.lrc", "lrc", "bilingual"),
     ]
+
+
+def _translation_spec(stem: str, fmt: str, target_lang: str) -> tuple[str, str, str, str, str]:
+    lang = normalize_target_language(target_lang)
+    label = "繁中" if lang == DEFAULT_TARGET_LANG else language_name(lang, locale="zh")
+    suffix = lang.lower().replace("-", "_")
+    return f"{fmt}_zh", f"{label} {fmt.upper()}", f"{stem}.{suffix}.{fmt}", fmt, "translation"
 
 
 def build_format_specs_for_source(
     source_format: str,
     stem: str,
+    target_lang: str = DEFAULT_TARGET_LANG,
 ) -> list[tuple[str, str, str, str, str]]:
     """All downloadable formats ordered with the user's preferred bilingual primary format first."""
     if source_format == "txt":
         return [
             ("txt_bilingual", "雙語 TXT", f"{stem}.bilingual.txt", "txt", "bilingual"),
-            ("txt_zh", "繁中 TXT", f"{stem}.zh_tw.txt", "txt", "translation"),
+            _translation_spec(stem, "txt", target_lang),
         ]
     return [
         ("srt_bilingual", "雙語 SRT", f"{stem}.bilingual.srt", "srt", "bilingual"),
-        ("srt_zh", "繁中 SRT", f"{stem}.zh_tw.srt", "srt", "translation"),
+        _translation_spec(stem, "srt", target_lang),
         ("txt_bilingual", "雙語 TXT", f"{stem}.bilingual.txt", "txt", "bilingual"),
-        ("txt_zh", "繁中 TXT", f"{stem}.zh_tw.txt", "txt", "translation"),
+        _translation_spec(stem, "txt", target_lang),
         ("lrc_bilingual", "雙語 LRC", f"{stem}.bilingual.lrc", "lrc", "bilingual"),
-        ("lrc_zh", "繁中 LRC", f"{stem}.zh_tw.lrc", "lrc", "translation"),
+        _translation_spec(stem, "lrc", target_lang),
     ]
 
 
@@ -137,7 +147,8 @@ async def export_document(job: JobRecord, doc: SubtitleDocument, cue_line_no: di
 
     try:
         job.stage = "export"
-        specs = build_export_specs(doc, job.safe_stem, primary_only=bool(store))
+        specs = build_export_specs(doc, job.safe_stem, primary_only=bool(store),
+                                   target_lang=job.policy.get("target_lang", DEFAULT_TARGET_LANG))
         commit_pairs: list[tuple[Path, Path]] = []
         outputs_meta: list[dict[str, Any]] = []
         file_map: dict[str, tuple[Path, str]] = {}

@@ -101,13 +101,13 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
     onHealth(data);
   });
 
-  async function control(action, body) {
+  async function control(action, body, timeoutMs = 30000) {
     if (!active) throw new Error("尚未連線至本機內核");
     // Stop must reach the server while start is still warming up.
     const version = ++revision;
     try {
       const live = body !== undefined
-        ? await requestJson("/v1/live/" + action, { method: "POST", body, timeoutMs: 30000 })
+        ? await requestJson("/v1/live/" + action, { method: "POST", body, timeoutMs })
         : await request("/v1/live/" + action, "POST");
       if (typeof live?.running !== "boolean" || typeof live.starting !== "boolean") {
         throw new Error("內核回應格式錯誤");
@@ -132,9 +132,9 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
     const state = msg?.state;
     if (!["draft", "streaming", "final"].includes(state)) return;
     if (!Number.isSafeInteger(msg.id) || msg.id < 1) return;
-    if (typeof msg.ja !== "string" || !msg.ja.trim()) return;
-    if (typeof msg.zh_tw !== "string") return;
-    if (state === "final" && !msg.zh_tw.trim()) return;
+    const discarded = state === "final" && msg.discarded === true;
+    if (typeof msg.ja !== "string" || (!discarded && !msg.ja.trim())) return;
+    if (typeof msg.zh_tw !== "string" || (state === "final" && !discarded && !msg.zh_tw.trim())) return;
     if (msg.start_ms != null && (!Number.isSafeInteger(msg.start_ms) || msg.start_ms < 0)) return;
     if (msg.end_ms != null && (!Number.isSafeInteger(msg.end_ms) || msg.end_ms < (msg.start_ms ?? 0))) return;
     onCaption(msg);
@@ -291,7 +291,7 @@ window.createKernel = function createKernel({ onStatus, onHealth, onConnection, 
     getTelemetry: () => requestJson("/v1/telemetry", { method: "GET", timeoutMs: 3000 }),
     getOverlayPrefs: () => requestJson("/v1/overlay/prefs", { method: "GET", timeoutMs: 4000 }),
     saveOverlayPrefs: payload => requestJson("/v1/overlay/prefs", { method: "PUT", body: payload, timeoutMs: 6000 }),
-    setLiveEngine: engine => requestJson("/v1/live/engine", { method: "POST", body: { engine }, timeoutMs: 8000 }),
+    setLiveEngine: engine => control("engine", { engine }, 8000),
     getProviders: fetchProviders,
     saveProviders: async payload => {
       const token = await ensureAdminToken();

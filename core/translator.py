@@ -18,6 +18,8 @@ import httpx
 from opencc import OpenCC
 
 from core import GLOSSARY_PATH, load_glossary
+from core.defaults import INDEX_PROFILE_ID
+from core.languages import DEFAULT_TARGET_LANG, detect_text_language, normalize_source_language, normalize_target_language
 from core.prompts import (
     _GALTRANSL_DEFAULT_OPTS,
     _GALTRANSL_LOOP_RETRY_OPTS,
@@ -26,6 +28,7 @@ from core.prompts import (
     _SAKURA_DEFAULT_OPTS,
     _SAKURA_LOOP_RETRY_OPTS,
     generation_options as _opts_for_style,
+    ollama_prompt,
 )
 from core.job_policy import profile_key
 from core.providers import (
@@ -95,6 +98,7 @@ MAX_TEXT_CHARS = 12000
 MAX_TEXT_LINES = 120
 MAX_CONTEXT_ITEMS = 24
 MAX_CONTEXT_FIELD_CHARS = 2000
+FILE_VRAM_LIMIT = 3_000_000_000
 DEGRADE_COOLDOWN_SEC = 300.0
 VALID_SESSION_MODES = frozenset({"live", "translate", "job"})
 
@@ -146,6 +150,10 @@ class EndpointMismatchError(RuntimeError):
 
 class TranslatorFatalError(RuntimeError):
     """Raised when provider is unreachable, auth fails, model is missing, or VRAM switch fails."""
+
+
+class FileModelBudgetError(ModelSwitchError):
+    """A file job requires a local model that fits in the configured GPU budget."""
 
 
 def _busy_message(mode: str | None) -> str:
@@ -423,15 +431,18 @@ class Translator:
 
     async def _probe_recovery(self) -> None:
         probes = ("こんにちは。", "ありがとう。")
-        local_prof = self.registry.get_local_fallback_profile("live")
+        local_prof = self.registry.get_profile(self._active_provider_id) if self._active_provider_id else None
+        if local_prof is None or local_prof.kind != "ollama":
+            local_prof = self.registry.get_local_fallback_profile("live")
         if local_prof is None:
             return
         try:
             async with asyncio.timeout(max(6.0, local_prof.live_timeout_sec * 2.5)):
                 async with self._infer_lock:
+                    await self._ensure_profile_model(local_prof)
                     model_opts: dict[str, Any] = {
                         "num_ctx": local_prof.num_ctx,
-                        **_SAKURA_DEFAULT_OPTS,
+                        **_opts_for_style(local_prof.prompt_style, is_live=True, loop_retry=False),
                         "num_predict": 64,
                     }
                     if self._is_model_degraded(local_prof.model, local_prof.base_url):
@@ -443,7 +454,7 @@ class Translator:
                         raw, _done = await self._ollama.post_chat(
                             {
                                 "model": local_prof.model,
-                                "messages": messages,
+                                **ollama_prompt(local_prof.prompt_style, messages),
                                 "stream": False,
                                 "keep_alive": self.keep_alive,
                                 "options": model_opts,
@@ -541,13 +552,12 @@ class Translator:
                 return True
         return False
 
-    async def _ensure_profile_model(self, prof: ProviderProfile, timeout: float = 5.0) -> None:
+    async def _ensure_profile_model(self, prof: ProviderProfile, timeout: float = 5.0) -> dict | None:
         if prof.base_url and prof.base_url.rstrip("/") != self.ollama_base_url:
-            await self._ensure_model(prof.model, timeout=timeout, base_url=prof.base_url)
-        else:
-            await self._ensure_model(prof.model, timeout=timeout)
+            return await self._ensure_model(prof.model, timeout=timeout, base_url=prof.base_url)
+        return await self._ensure_model(prof.model, timeout=timeout)
 
-    async def _ensure_model(self, target_model: str, timeout: float = 5.0, base_url: str | None = None) -> None:
+    async def _ensure_model(self, target_model: str, timeout: float = 5.0, base_url: str | None = None) -> dict | None:
         try:
             ps = await (self.refresh_ps_fresh(base_url=base_url) if base_url else self.refresh_ps_fresh())
         except Exception as exc:
@@ -555,8 +565,6 @@ class Translator:
             raise ModelSwitchError(f"無法連線 Ollama 確認顯存狀態：{exc}") from exc
 
         others = [m["name"] for m in ps if m.get("name") and not self._model_matches(m["name"], target_model)]
-        if not others:
-            return
         other_unmanaged = [name for name in others if not self._is_managed_model(name, base_url=base_url)]
         if other_unmanaged:
             raise ModelSwitchError(
@@ -566,6 +574,7 @@ class Translator:
             confirmed = await self._unload_and_confirm(name, timeout=timeout, base_url=base_url)
             if not confirmed:
                 raise ModelSwitchError(f"舊模型卸載失敗或未在 {timeout:.0f}s 內釋放顯存：{name}")
+        return next((m for m in ps if self._model_matches(m.get("name"), target_model)), None)
 
     async def _stream_chat(
         self,
@@ -575,6 +584,7 @@ class Translator:
         active_gloss: dict[str, str] | None = None,
         source_text: str = "",
         base_url: str | None = None,
+        target_lang: str = DEFAULT_TARGET_LANG,
     ) -> tuple[str, str | None, float | None]:
         gloss = active_gloss or {}
 
@@ -582,7 +592,7 @@ class Translator:
             cleaned_partial, _ = _clean_output(buf, source_text)
             if not cleaned_partial:
                 return ""
-            return convert_to_tw_with_glossary(cleaned_partial, gloss, self._cc, self._cc_t2s)
+            return self._render_target(cleaned_partial, target_lang, gloss)
 
         return await self._ollama.stream_chat(
             payload=payload,
@@ -605,6 +615,8 @@ class Translator:
         active_gloss: dict[str, str] | None = None,
         source_text: str = "",
         base_url: str | None = None,
+        prompt_style: str = "sakura",
+        target_lang: str = DEFAULT_TARGET_LANG,
     ) -> tuple[str, str | None, float | None]:
         options: dict[str, Any] = {"num_ctx": num_ctx, **_SAKURA_DEFAULT_OPTS}
         if options_extra:
@@ -617,13 +629,13 @@ class Translator:
 
         payload = {
             "model": model,
-            "messages": messages,
+            **ollama_prompt(prompt_style, messages),
             "stream": True,
             "keep_alive": self.keep_alive,
             "options": options,
         }
 
-        stream_kwargs: dict[str, Any] = {}
+        stream_kwargs: dict[str, Any] = {"target_lang": target_lang}
         unload_kwargs: dict[str, Any] = {}
         if non_default_url is not None:
             stream_kwargs["base_url"] = non_default_url
@@ -698,6 +710,31 @@ class Translator:
 
     def get_profile_for_mode(self, mode: str) -> ProviderProfile:
         return self.registry.get_profile_for_mode(mode)
+
+    def resolve_profile(
+        self, mode: str, source_lang: str, target_lang: str = DEFAULT_TARGET_LANG, *, for_file: bool = False,
+    ) -> ProviderProfile:
+        source_lang = normalize_source_language(source_lang)
+        target_lang = normalize_target_language(target_lang)
+        profile = self.get_profile_for_mode(mode)
+        compatible = profile.supports_language(source_lang, target_lang)
+        if profile.kind == "openai_compat":
+            if compatible:
+                return profile
+            raise ValueError(f"「{profile.name}」不支援此語言組合，請選擇相容的翻譯模型")
+        if compatible and not (for_file and (
+            profile.id == "local_galtransl" or profile.prompt_style == "streamrevise"
+        )):
+            return profile
+        local = self.registry.get_profile(INDEX_PROFILE_ID)
+        if local is not None and local.kind == "ollama" and local.supports_language(source_lang, target_lang):
+            return local
+        raise ValueError("此語言組合需要本機 Index-Translate 或相容的翻譯模型")
+
+    def _render_target(self, text: str, target_lang: str, glossary: dict[str, str]) -> str:
+        if target_lang == DEFAULT_TARGET_LANG:
+            return convert_to_tw_with_glossary(text, glossary, self._cc, self._cc_t2s)
+        return text
 
     def get_providers_public(self) -> dict[str, Any]:
         return self.registry.get_public_view()
@@ -787,7 +824,7 @@ class Translator:
                     raw, done_reason, ttft_ms = await self._ollama.stream_chat(
                         payload={
                             "model": prof.model,
-                            "messages": msgs,
+                            **ollama_prompt(prof.prompt_style, msgs),
                             "stream": True,
                             "keep_alive": self.keep_alive,
                             "options": {"num_ctx": prof.num_ctx, "temperature": 0.1, "num_predict": 64},
@@ -819,19 +856,47 @@ class Translator:
 
     # --- Mode Preparation & Warmup ---
 
-    async def prepare_mode(self, mode: str) -> None:
+    async def prepare_mode(self, mode: str, *, profile: ProviderProfile | None = None, for_file: bool = False) -> None:
         if mode not in ("quality", "live"):
             raise ValueError(f"不支援的翻譯模式：{mode}（僅支援 quality 或 live）")
-        prof = self.get_profile_for_mode(mode)
+        prof = profile or self.get_profile_for_mode(mode)
         if prof.kind == "openai_compat":
             if not prof.base_url:
                 raise ValueError(f"引擎「{prof.name}」尚未設定遠端網址，請先在「雲端／模型」填入端點 URL")
             return
         async with self._infer_lock:
-            await self._ensure_profile_model(prof, timeout=5.0)
+            loaded = await self._ensure_profile_model(prof, timeout=5.0)
+            if for_file or self._session_mode == "job":
+                limit_message = f"「{prof.name}」超過本機顯存上限 3 GB，請選擇雲端模型處理檔案"
+                # Disk size and total resident size both include weights that can stay on CPU.
+                if (loaded and loaded.get("context_length") == prof.num_ctx
+                        and (loaded.get("size_vram") or 0) > FILE_VRAM_LIMIT):
+                    await self._unload_and_confirm(prof.model, base_url=prof.base_url)
+                    raise FileModelBudgetError(limit_message)
+                try:
+                    await self._ollama.preload(prof, self.keep_alive)
+                except ProviderError as exc:
+                    if _is_gpu_oom_error(str(exc)):
+                        raise FileModelBudgetError(limit_message) from exc
+                    raise
+                try:
+                    models = await self.refresh_ps_fresh(base_url=prof.base_url)
+                except Exception as exc:
+                    await self._unload_and_confirm(prof.model, base_url=prof.base_url)
+                    raise ModelSwitchError(f"無法確認「{prof.name}」載入後的顯存用量") from exc
+                model = next((m for m in models if self._model_matches(m.get("name"), prof.model)), None)
+                used = model.get("size_vram") if model else None
+                if used is None or used > FILE_VRAM_LIMIT:
+                    await self._unload_and_confirm(prof.model, base_url=prof.base_url)
+                    if used is None:
+                        raise ModelSwitchError(f"無法確認「{prof.name}」載入後的顯存用量")
+                    raise FileModelBudgetError(limit_message)
 
-    async def warmup_live(self) -> None:
-        prof = self.get_profile_for_mode("live")
+    async def warmup_live(
+        self, *, profile: ProviderProfile | None = None, source_lang: str = "ja", target_lang: str = DEFAULT_TARGET_LANG,
+    ) -> None:
+        target_lang = normalize_target_language(target_lang)
+        prof = profile or self.get_profile_for_mode("live")
         if prof.kind == "openai_compat":
             if not prof.base_url:
                 raise ValueError(f"引擎「{prof.name}」尚未設定遠端網址，請先在「雲端／模型」填入端點 URL")
@@ -846,7 +911,12 @@ class Translator:
         async with self._infer_lock:
             self._reset_circuit_breaker()
             await self._ensure_profile_model(prof, timeout=5.0)
-            messages, _ = PromptBuilder.build_messages(prof.prompt_style, "こんにちは。", [], [], 0, 800)
+            sample = "こんにちは。" if source_lang == "ja" else "The meeting starts at eight."
+            messages, _ = PromptBuilder.build_messages(
+                prof.prompt_style, sample, [], [], 0, 800,
+                source_lang="ja" if source_lang == "ja" else "en", target_lang=target_lang,
+            )
+            self._active_provider_id = prof.id
             try:
                 raw, _done, _ttft = await self._chat_with_oom_guard(
                     model=prof.model,
@@ -854,8 +924,10 @@ class Translator:
                     num_ctx=prof.num_ctx,
                     options_extra=_opts_for_style(prof.prompt_style, is_live=True, loop_retry=False),
                     timeout=self.timeout_sec,
-                    source_text="こんにちは。",
+                    source_text=sample,
                     base_url=prof.base_url,
+                    prompt_style=prof.prompt_style,
+                    target_lang=target_lang,
                 )
                 if not raw.strip():
                     raise RuntimeError("預熱回傳空結果")
@@ -882,6 +954,7 @@ class Translator:
         source: str,
         active_gloss: dict[str, str],
         on_partial: Callable[[str], None] | None,
+        target_lang: str,
     ) -> tuple[str, str | None, float | None]:
         if prof.kind == "openai_compat":
             if not prof.base_url:
@@ -890,7 +963,7 @@ class Translator:
 
             def _transform(buf: str) -> str:
                 cleaned_p, _ = _clean_output(buf, source)
-                return convert_to_tw_with_glossary(cleaned_p, active_gloss, self._cc, self._cc_t2s) if cleaned_p else ""
+                return self._render_target(cleaned_p, target_lang, active_gloss) if cleaned_p else ""
 
             return await self._remote.stream_chat(
                 base_url=prof.base_url,
@@ -924,6 +997,8 @@ class Translator:
                 active_gloss=active_gloss,
                 source_text=source,
                 base_url=prof.base_url,
+                prompt_style=prof.prompt_style,
+                target_lang=target_lang,
             )
 
     async def _execute_provider_translation(
@@ -937,9 +1012,17 @@ class Translator:
         is_live: bool,
         deadline_sec: float,
         on_partial: Callable[[str], None] | None = None,
+        source_lang: str = "ja",
+        target_lang: str = DEFAULT_TARGET_LANG,
+        previous_translation: str = "",
+        final: bool = True,
     ) -> tuple[str, str, bool, float | None]:
         """Execute ONE translation with shared wall-clock deadline across initial call + single retry."""
+        if target_lang != DEFAULT_TARGET_LANG:
+            matched = []
         active_gloss = dict(matched)
+        prompt_args = {"source_lang": source_lang, "target_lang": target_lang,
+                       "previous_translation": previous_translation, "final": final}
         default_opts = _opts_for_style(prof.prompt_style, is_live=is_live, loop_retry=False)
         t_exec = time.perf_counter()
         deadline = time.monotonic() + max(0.5, float(deadline_sec))
@@ -952,7 +1035,7 @@ class Translator:
 
         async with asyncio.timeout(max(0.5, float(deadline_sec))):
             messages, used_hist = PromptBuilder.build_messages(
-                prof.prompt_style, source, history, matched, max_turns, char_budget
+                prof.prompt_style, source, history, matched, max_turns, char_budget, **prompt_args,
             )
             runaway = False
             cleaned = ""
@@ -969,6 +1052,7 @@ class Translator:
                     source=source,
                     active_gloss=active_gloss,
                     on_partial=on_partial,
+                    target_lang=target_lang,
                 )
                 cleaned, suspicious_multiline = _clean_output(raw, source)
                 runaway = _has_runaway_loop(cleaned, source)
@@ -977,6 +1061,8 @@ class Translator:
 
             echoed = bool(not runaway and used_hist and _echoes_history(cleaned, used_hist, current_src=source))
             if suspicious_multiline or echoed or runaway:
+                if not final:
+                    raise _QualityOutputError("串流片段譯文無法使用")
                 logger.debug(
                     "Retrying without history (provider=%s, suspicious=%s, echoed=%s, runaway=%s)",
                     prof.id,
@@ -985,7 +1071,7 @@ class Translator:
                     runaway,
                 )
                 retry_msgs, _ = PromptBuilder.build_messages(
-                    prof.prompt_style, source, [], matched, 0, char_budget
+                    prof.prompt_style, source, [], matched, 0, char_budget, **prompt_args,
                 )
                 retry_opts = _opts_for_style(prof.prompt_style, is_live=is_live, loop_retry=runaway)
                 try:
@@ -997,6 +1083,7 @@ class Translator:
                         source=source,
                         active_gloss=active_gloss,
                         on_partial=None,
+                        target_lang=target_lang,
                     )
                 except RunawayLoopError as loop_exc:
                     raise _QualityOutputError("模型輸出出現重複迴圈，重試後仍異常", truncated=False) from loop_exc
@@ -1016,7 +1103,7 @@ class Translator:
             self._active_base_url = normalize_base_url(prof.base_url)
             self._active_provider_id = prof.id
             self._active_mode = "live" if is_live else "quality"
-            zh_tw = convert_to_tw_with_glossary(cleaned, active_gloss, self._cc, self._cc_t2s)
+            zh_tw = self._render_target(cleaned, target_lang, active_gloss)
             elapsed_sec = max(0.02, time.perf_counter() - t_exec)
             chars = len(zh_tw.strip())
             self._last_speed = {
@@ -1037,13 +1124,20 @@ class Translator:
         history: list[tuple[str, str]] | None = None,
         on_partial: Callable[[str], None] | None = None,
         source_lang: str = "ja",
+        *,
+        target_lang: str = DEFAULT_TARGET_LANG,
+        profile: ProviderProfile | None = None,
+        previous_translation: str = "",
+        final: bool = True,
     ) -> TranslationResult:
         source = ja_text.strip()
         if not source:
             return TranslationResult(zh_tw="", zh_raw="", ok=True, fallback_to_source=False, elapsed_ms=0.0)
 
+        source_lang = normalize_source_language(source_lang, default="ja")
+        target_lang = normalize_target_language(target_lang)
         t0 = time.perf_counter()
-        prof = self.get_profile_for_mode("live")
+        prof = profile or self.resolve_profile("live", source_lang, target_lang)
         glossary = self._reload_glossary_if_needed()
         matched = self._matched_glossary(source, glossary)
 
@@ -1052,7 +1146,8 @@ class Translator:
             if cb_entry is not None and time.monotonic() < cb_entry[0]:
                 if prof.fallback_to_local:
                     return await self._fallback_live_to_local(
-                        source, history, matched, on_partial, f"遠端冷卻中：{cb_entry[1]}", t0, source_lang=source_lang
+                        source, history, matched, on_partial, f"遠端冷卻中：{cb_entry[1]}", t0,
+                        source_lang=source_lang, target_lang=target_lang,
                     )
                 return TranslationResult(
                     zh_tw=source,
@@ -1075,6 +1170,8 @@ class Translator:
                     is_live=True,
                     deadline_sec=prof.live_timeout_sec,
                     on_partial=on_partial,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
                 )
                 self._remote_cb.pop(prof.id, None)
                 self._remote_fallback_active = False
@@ -1122,7 +1219,8 @@ class Translator:
                 self._remote_cb[prof.id] = (time.monotonic() + self._remote_cb_cooldown, err_msg[:120])
                 if prof.fallback_to_local:
                     return await self._fallback_live_to_local(
-                        source, history, matched, on_partial, err_msg, t0, source_lang=source_lang
+                        source, history, matched, on_partial, err_msg, t0,
+                        source_lang=source_lang, target_lang=target_lang,
                     )
                 return TranslationResult(
                     zh_tw=source,
@@ -1135,7 +1233,10 @@ class Translator:
                     used_fallback_provider=False,
                 )
 
-        return await self._run_local_live(prof, source, history, matched, on_partial, t0, used_fallback=False)
+        return await self._run_local_live(
+            prof, source, history, matched, on_partial, t0,
+            source_lang=source_lang, target_lang=target_lang, previous_translation=previous_translation, final=final,
+        )
 
     async def _fallback_live_to_local(
         self,
@@ -1146,8 +1247,9 @@ class Translator:
         remote_err: str,
         t0: float,
         source_lang: str = "ja",
+        target_lang: str = DEFAULT_TARGET_LANG,
     ) -> TranslationResult:
-        local_prof = self.registry.get_local_fallback_profile("live", source_lang=source_lang)
+        local_prof = self.registry.get_local_fallback_profile("live", source_lang, target_lang)
         if local_prof is None:
             return TranslationResult(
                 zh_tw=source,
@@ -1169,6 +1271,8 @@ class Translator:
             t0,
             timeout_override=cold_grace,
             used_fallback=True,
+            source_lang=source_lang,
+            target_lang=target_lang,
         )
         if not res.error:
             res.error = f"遠端異常已自動回退本機：{remote_err[:80]}"
@@ -1184,8 +1288,14 @@ class Translator:
         t0: float,
         timeout_override: float | None = None,
         used_fallback: bool = False,
+        source_lang: str = "ja",
+        target_lang: str = DEFAULT_TARGET_LANG,
+        previous_translation: str = "",
+        final: bool = True,
     ) -> TranslationResult:
         eff_timeout = float(timeout_override) if timeout_override is not None else prof.live_timeout_sec
+        if not final:
+            eff_timeout = min(eff_timeout, 2.0)
         if self._cb_open_until > 0.0:
             if time.monotonic() < self._cb_open_until:
                 return TranslationResult(
@@ -1221,6 +1331,10 @@ class Translator:
                 is_live=True,
                 deadline_sec=eff_timeout,
                 on_partial=on_partial,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                previous_translation=previous_translation,
+                final=final,
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if truncated:
@@ -1250,7 +1364,8 @@ class Translator:
         except TimeoutError:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             reason = f"即時翻譯逾時 ({eff_timeout:.1f}s)"
-            self._trip_circuit_breaker(reason)
+            if final:
+                self._trip_circuit_breaker(reason)
             return TranslationResult(
                 zh_tw=source,
                 zh_raw="",
@@ -1279,7 +1394,7 @@ class Translator:
             err_msg = self._redact(str(exc) or repr(exc))
             logger.warning("Local live translation failed (%.1f ms): %r", elapsed_ms, exc)
             low = err_msg.casefold()
-            if (
+            if final and (
                 "http 500" in low
                 or "illegal memory access" in low
                 or "terminated" in low
@@ -1306,13 +1421,21 @@ class Translator:
         use_glossary: bool = True,
         source_lang: str = "ja",
         execution_policy: dict | None = None,
+        *,
+        target_lang: str = DEFAULT_TARGET_LANG,
+        profile: ProviderProfile | None = None,
     ) -> LineTranslation:
         """Shared single-line core used by both M2 text translation and M3 file jobs."""
         cleaned_src = src.strip()
         if not cleaned_src:
             return LineTranslation(ja="", zh_tw="", zh_raw="", ok=True, truncated=False)
 
-        prof = self.get_profile_for_mode(mode)
+        legacy = bool(execution_policy and execution_policy.get("version") == 1)
+        if not legacy:
+            source_lang = normalize_source_language(source_lang, default="ja")
+            target_lang = normalize_target_language(target_lang)
+        prof = profile or (self.get_profile_for_mode(mode) if legacy else self.resolve_profile(mode, source_lang, target_lang))
+        prompt_source = "ja" if legacy else source_lang
         max_turns = self.quality_history_turns if mode == "quality" else self.live_history_turns
         prompt_budget = 1600 if mode == "quality" else 800
         max_line_chars = 500 if mode == "quality" else 250
@@ -1353,6 +1476,8 @@ class Translator:
                     is_live=(mode == "live"),
                     deadline_sec=deadline_sec,
                     on_partial=None,
+                    source_lang=prompt_source,
+                    target_lang=target_lang,
                 )
             except _QualityOutputError as exc:
                 return LineTranslation(
@@ -1371,10 +1496,13 @@ class Translator:
             except (ProviderTransientError, TimeoutError) as exc:
                 err_msg = self._redact(str(exc) or repr(exc))
                 if active_prof.kind == "openai_compat" and active_prof.fallback_to_local:
-                    local_prof = self.registry.get_local_fallback_profile(mode, source_lang=source_lang)
-                    if execution_policy and local_prof is not None:
-                        if profile_key(local_prof, mode) != execution_policy["fallback"]:
+                    if execution_policy is not None:
+                        expected = execution_policy["fallback"]
+                        local_prof = self.registry.get_profile(expected["id"]) if expected else None
+                        if expected and (local_prof is None or profile_key(local_prof, mode) != expected):
                             raise EndpointMismatchError("Job fallback changed")
+                    else:
+                        local_prof = self.registry.get_local_fallback_profile(mode, source_lang, target_lang)
                     if local_prof is not None:
                         logger.warning(
                             "Remote line translation transient error (%s -> %s fallback): %s",
@@ -1383,8 +1511,9 @@ class Translator:
                             err_msg,
                         )
                         try:
-                            async with self._infer_lock:
-                                await self._ensure_profile_model(local_prof, timeout=5.0)
+                            await self.prepare_mode(
+                                mode, profile=local_prof, for_file=execution_policy is not None and not legacy,
+                            )
                             zh_tw, cleaned, truncated, _ttft = await self._execute_provider_translation(
                                 prof=local_prof,
                                 source=chunk,
@@ -1395,6 +1524,8 @@ class Translator:
                                 is_live=(mode == "live"),
                                 deadline_sec=max(local_prof.timeout_sec, 15.0),
                                 on_partial=None,
+                                source_lang=prompt_source,
+                                target_lang=target_lang,
                             )
                             used_provider_id = local_prof.id
                             used_fallback = True
@@ -1410,6 +1541,8 @@ class Translator:
                                 provider_id=local_prof.id,
                                 used_fallback_provider=True,
                             )
+                        except FileModelBudgetError:
+                            raise
                         except Exception as fb_exc:
                             if _is_fatal_ollama_error(fb_exc):
                                 raise TranslatorFatalError(self._redact(str(fb_exc))) from fb_exc
@@ -1475,8 +1608,9 @@ class Translator:
             chunk_tw.append(zh_tw)
             chunk_raw.append(cleaned)
 
-        joined_tw = "".join(chunk_tw)
-        joined_raw = "".join(chunk_raw)
+        separator = "" if target_lang in ("zh", "zh-TW", "ja", "yue") else " "
+        joined_tw = separator.join(chunk_tw)
+        joined_raw = separator.join(chunk_raw)
         if joined_raw:
             history.append((cleaned_src, joined_raw))
         return LineTranslation(
@@ -1498,6 +1632,8 @@ class Translator:
         is_disconnected: Callable[[], Awaitable[bool]] | None = None,
         source_lang: str = "ja",
         expected_endpoint_sig: str | None = None,
+        *,
+        target_lang: str = DEFAULT_TARGET_LANG,
     ) -> dict[str, Any]:
         if mode not in ("quality", "live"):
             raise ValueError(f"不支援的翻譯模式：{mode}（僅支援 quality 或 live）")
@@ -1507,6 +1643,9 @@ class Translator:
             raise ValueError("待翻譯文字不可為空")
         if len(text) > MAX_TEXT_CHARS:
             raise ValueError(f"單次輸入超過 {MAX_TEXT_CHARS} 字元上限")
+        source_lang = normalize_source_language(source_lang, default="ja")
+        target_lang = normalize_target_language(target_lang)
+        detected = await asyncio.to_thread(detect_text_language, text) if source_lang == "auto" else source_lang
 
         raw_lines = text.splitlines()
         non_empty_count = sum(1 for ln in raw_lines if ln.strip())
@@ -1526,6 +1665,7 @@ class Translator:
             active_sig = self.get_profile_for_mode(mode).endpoint_signature()
             if expected_endpoint_sig is not None and expected_endpoint_sig.strip() != active_sig:
                 raise EndpointMismatchError("引擎設定已在其他分頁變更，請重新同步後再送出翻譯")
+            profile = self.resolve_profile(mode, detected, target_lang)
 
             glossary_snapshot = dict(self._reload_glossary_if_needed()) if use_glossary else {}
             history: deque[tuple[str, str]] = deque(maxlen=max_turns)
@@ -1540,7 +1680,7 @@ class Translator:
                     if c_ja and c_zh:
                         history.append((c_ja, c_zh))
 
-            await self.prepare_mode(mode)
+            await self.prepare_mode(mode, profile=profile)
 
             out_lines: list[dict[str, Any]] = []
             combined_zh: list[str] = []
@@ -1548,7 +1688,7 @@ class Translator:
             failed_lines = 0
             aborted = False
             any_fallback = False
-            actual_provider_id = self.get_profile_for_mode(mode).id
+            actual_provider_id = profile.id
 
             for line_idx, raw_line in enumerate(raw_lines):
                 if is_disconnected is not None and await is_disconnected():
@@ -1570,7 +1710,9 @@ class Translator:
                     history=history,
                     glossary_snapshot=glossary_snapshot,
                     use_glossary=use_glossary,
-                    source_lang=source_lang,
+                    source_lang=detected,
+                    target_lang=target_lang,
+                    profile=profile,
                 )
                 if not res.ok:
                     failed_lines += 1
@@ -1616,6 +1758,9 @@ class Translator:
                 "provider_id": active_prof.id,
                 "provider_kind": active_prof.kind,
                 "provider_name": active_prof.name,
+                "source_lang": source_lang,
+                "target_lang": target_lang,
+                "detected_source_lang": detected,
                 "used_fallback_provider": any_fallback,
                 "mode": mode,
                 "elapsed_ms": round(elapsed_ms, 1),

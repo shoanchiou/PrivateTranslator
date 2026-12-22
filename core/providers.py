@@ -21,14 +21,15 @@ from urllib.parse import urlparse
 import httpx
 
 from core import PROJECT_ROOT, update_config
-from core.defaults import DEFAULT_PROFILES
+from core.defaults import DEFAULT_PROFILES, INDEX_PROFILE_ID
+from core.languages import DEFAULT_TARGET_LANG
 from core.prompts import GALTRANSL_SYS, GENERAL_SYS, SAKURA_SYS, PromptBuilder, build_general_messages
 
 logger = logging.getLogger(__name__)
 
 SECRETS_PATH = PROJECT_ROOT / "secrets.local.json"
 VALID_PROVIDER_KINDS = frozenset({"ollama", "openai_compat"})
-VALID_PROMPT_STYLES = frozenset({"sakura", "galtransl", "general"})
+VALID_PROMPT_STYLES = frozenset({"sakura", "galtransl", "general", "index_translate", "streamrevise"})
 VALID_KEY_MODES = frozenset({"stored", "override", "clear"})
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -290,10 +291,12 @@ class ProviderProfile:
     def endpoint_signature(self) -> str:
         return f"{self.kind}:{self.id}:{normalize_base_url(self.base_url)}"
 
-    def supports_language(self, source_lang: str | None = "ja") -> bool:
-        if self.prompt_style == "general":
+    def supports_language(self, source_lang: str | None = "ja", target_lang: str = DEFAULT_TARGET_LANG) -> bool:
+        if self.prompt_style in ("general", "index_translate"):
             return True
-        return is_japanese_lang(source_lang)
+        if self.prompt_style == "streamrevise":
+            return source_lang in ("auto", "zh", "en", "ja") and target_lang in ("zh", "zh-TW", "en", "ja")
+        return is_japanese_lang(source_lang) and target_lang == DEFAULT_TARGET_LANG
 
     def to_config_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -323,6 +326,8 @@ class ProviderProfile:
         prompt_style = str(raw.get("prompt_style") or "sakura").strip().lower()
         if prompt_style not in VALID_PROMPT_STYLES:
             raise ValueError(f"不支援的提示詞風格：{prompt_style}")
+        if prompt_style == "streamrevise" and kind != "ollama":
+            raise ValueError("StreamRevise 需要本機 Ollama 引擎")
         raw_url = str(raw.get("base_url") or "")
         base_url = validate_provider_url(
             raw_url,
@@ -558,14 +563,19 @@ class ProfileRegistry:
     def get_profile(self, profile_id: str) -> ProviderProfile | None:
         return self._profiles.get(profile_id)
 
-    def get_local_fallback_profile(self, mode: str = "live", source_lang: str = "ja") -> ProviderProfile | None:
+    def get_local_fallback_profile(
+        self, mode: str = "live", source_lang: str = "ja", target_lang: str = DEFAULT_TARGET_LANG,
+        *, for_file: bool = False, legacy: bool = False,
+    ) -> ProviderProfile | None:
         preferred = "local_galtransl" if mode == "quality" else "local_sakura"
-        prof = self._profiles.get(preferred)
-        if prof is not None and prof.kind == "ollama" and prof.supports_language(source_lang):
-            return prof
-        for p in self._profiles.values():
-            if p.kind == "ollama" and p.supports_language(source_lang):
-                return p
+        candidates = [self._profiles.get(preferred), self._profiles.get(INDEX_PROFILE_ID), *self._profiles.values()]
+        for prof in candidates:
+            if prof is None or prof.kind != "ollama" or prof.prompt_style == "streamrevise":
+                continue
+            if (for_file and prof.id == "local_galtransl") or (legacy and prof.id == INDEX_PROFILE_ID):
+                continue
+            if prof.supports_language(source_lang, target_lang):
+                return prof
         return None
 
     def get_profile_for_mode(self, mode: str) -> ProviderProfile:
@@ -1031,8 +1041,10 @@ class OllamaProvider:
         models: list[dict[str, Any]] = []
         for m in data.get("models", []):
             size = int(m.get("size", 0) or 0)
-            size_vram = int(m.get("size_vram", 0) or 0)
-            gpu_pct = round(size_vram * 100.0 / size, 1) if size > 0 else 0.0
+            size_vram = m.get("size_vram")
+            if type(size_vram) is not int or size_vram < 0:
+                size_vram = None
+            gpu_pct = round((size_vram or 0) * 100.0 / size, 1) if size > 0 else 0.0
             models.append(
                 {
                     "name": m.get("name") or m.get("model"),
@@ -1071,7 +1083,8 @@ class OllamaProvider:
     ) -> tuple[str, str | None]:
         req_timeout = self._default_timeout if timeout is None else float(timeout)
         client = self._get_client(base_url)
-        resp = await client.post("/api/chat", json=payload, timeout=req_timeout)
+        raw = payload.get("raw") is True
+        resp = await client.post("/api/generate" if raw else "/api/chat", json=payload, timeout=req_timeout)
         if resp.status_code >= 400:
             raise _classify_http_error(resp.status_code, resp.text[:500], "Ollama", ())
         data = resp.json()
@@ -1080,7 +1093,17 @@ class OllamaProvider:
         if data.get("done") is False:
             raise ProviderStreamError("Ollama 回應未完成（done=false）")
         msg = data.get("message") or {}
-        return str(msg.get("content", "")), data.get("done_reason")
+        return str(data.get("response", "") if raw else msg.get("content", "")), data.get("done_reason")
+
+    async def preload(self, profile: ProviderProfile, keep_alive: str) -> None:
+        response = await self._get_client(profile.base_url).post(
+            "/api/generate",
+            json={"model": profile.model, "prompt": "", "stream": False, "keep_alive": keep_alive,
+                  "options": {"num_ctx": profile.num_ctx}},
+            timeout=profile.timeout_sec,
+        )
+        if response.status_code >= 400:
+            raise _classify_http_error(response.status_code, response.text[:500], "Ollama", ())
 
     async def stream_chat(
         self,
@@ -1095,6 +1118,8 @@ class OllamaProvider:
         req_timeout = max(0.5, self._default_timeout if timeout is None else float(timeout))
         stream_payload = {**payload, "stream": True}
         client = self._get_client(base_url)
+        raw = payload.get("raw") is True
+        path = "/api/generate" if raw else "/api/chat"
 
         t0 = time.perf_counter()
         ttft_ms: float | None = None
@@ -1108,7 +1133,7 @@ class OllamaProvider:
 
         try:
             async with asyncio.timeout(req_timeout):
-                async with client.stream("POST", "/api/chat", json=stream_payload, timeout=req_timeout) as resp:
+                async with client.stream("POST", path, json=stream_payload, timeout=req_timeout) as resp:
                     if resp.status_code >= 400:
                         raw_err = await resp.aread()
                         body = raw_err[:2048].decode("utf-8", errors="replace")
@@ -1128,7 +1153,7 @@ class OllamaProvider:
                         if data.get("error"):
                             raise ProviderTransientError(f"Ollama error: {data['error']}")
                         msg = data.get("message") or {}
-                        delta = str(msg.get("content", ""))
+                        delta = str(data.get("response", "") if raw else msg.get("content", ""))
                         if delta:
                             if ttft_ms is None:
                                 ttft_ms = (time.perf_counter() - t0) * 1000.0

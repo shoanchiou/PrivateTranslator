@@ -40,6 +40,9 @@ class SegmentReplay:
             "pcm_sha256": digest(segment.pcm_16k.tobytes()),
             "asr": self.job.policy["asr"], "input": self.job.input_sha256,
         }
+        if self.job.policy.get("version") == 2:
+            signature["language"] = self.job.detected_source_lang
+            signature["engine"] = self.job.asr_engine
         old = self.store.pool.submit(self._read).result()
         if old is not None:
             if old["signature"] != signature or not isinstance(old["text"], str):

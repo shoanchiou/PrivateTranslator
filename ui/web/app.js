@@ -335,6 +335,50 @@
 
   let live = {}, health, api = "connecting", ws = "connecting";
   let pending = "", failure = "";
+  let languageChoicesKey = "";
+  const defaultTargetLang = "zh-TW";
+  const streamReviseLanguages = ["zh-TW", "zh", "en", "ja"];
+  const languageLabel = code => health?.languages?.choices?.find(choice => choice.code === code)?.label ||
+    (code === defaultTargetLang ? "繁體中文（台灣）" : code === "auto" ? "自動偵測" : code);
+  const languagePair = prefix => ({
+    source_lang: $(prefix + "SourceLang")?.value || "auto",
+    target_lang: $(prefix + "TargetLang")?.value || defaultTargetLang
+  });
+  const isStreamReviseLive = () => health?.translator?.live_prompt_style === "streamrevise";
+
+  function syncLanguageOptions() {
+    const catalog = health?.languages;
+    if (!catalog?.choices?.length) return;
+    const engine = live.asr_engine || "sensevoice";
+    const hasMedia = pickedFiles.some(f => MEDIA_EXTS.has(fileExt(f.name)));
+    const trial = isStreamReviseLive();
+    const key = [health.instance_id, engine, hasMedia, trial].join("|");
+    if (languageChoicesKey === key) return;
+    languageChoicesKey = key;
+    const fill = (id, codes, source, prefix) => {
+      const select = $(id);
+      if (!select) return;
+      const current = select.value;
+      const fallback = source ? "auto" : defaultTargetLang;
+      const choices = catalog.choices.filter(choice => (!source || choice.code !== defaultTargetLang) &&
+        (!codes || codes.includes(choice.code)));
+      if (source) choices.unshift({ code: "auto", label: "自動偵測" });
+      select.replaceChildren(...choices.map(({ code, label }) => {
+        const option = element("option", prefix + label);
+        option.value = code;
+        return option;
+      }));
+      select.value = choices.some(choice => choice.code === current) ? current : fallback;
+    };
+    const liveCodes = catalog.live?.[engine];
+    fill("liveSourceLang", trial ? (liveCodes || []).filter(code => streamReviseLanguages.includes(code)) : liveCodes, true, "");
+    fill("liveTargetLang", trial ? streamReviseLanguages : null, false, "");
+    fill("trSourceLang", null, true, "來源 · ");
+    fill("trTargetLang", null, false, "目標 · ");
+    fill("fileSourceLang", hasMedia ? catalog.media : null, true, "來源 · ");
+    fill("fileTargetLang", null, false, "目標 · ");
+  }
+
   const file = location.protocol === "file:";
   const demo = { name: "範例", lines: examples, sessionId: -1 };
   let latest = { name: "", lines: [], sessionId: null };
@@ -365,6 +409,10 @@
       : active() ? "即時字幕" : "最後一則字幕";
     else if (waiting) label = "即時字幕";
     write("previewLabel", label);
+    const visible = showingDraft ? activeDraft : content;
+    const sourceLang = visible?.detected_source_lang || visible?.source_lang;
+    $("original").lang = sourceLang && sourceLang !== "auto" ? sourceLang : "";
+    $("translated").lang = visible?.target_lang || "";
     if (showingDraft) {
       const zhText = activeDraft.zh_tw && activeDraft.zh_tw.trim()
         ? activeDraft.zh_tw
@@ -396,7 +444,8 @@
     tr.dataset.id = index;
     if (selected === line) tr.classList.add("selected");
     const ja = element("td", line.ja);
-    ja.lang = "ja";
+    const sourceLang = line.detected_source_lang || line.source_lang || (current === demo ? "ja" : "");
+    if (sourceLang && sourceLang !== "auto") ja.lang = sourceLang;
     const action = document.createElement("td");
     const button = document.createElement("button");
     button.type = "button";
@@ -406,7 +455,9 @@
     button.innerHTML = '<svg aria-hidden="true"><use href="#i-copy"/></svg>';
     action.append(button);
     const translation = line.zh_tw === line.ja ? "同原文" : line.zh_tw;
-    tr.append(element("td", timestamp(line.start_ms)), ja, element("td", translation), action);
+    const translated = element("td", translation);
+    if (line.target_lang) translated.lang = line.target_lang;
+    tr.append(element("td", timestamp(line.start_ms)), ja, translated, action);
     $("rows").append(tr);
   }
   function summary() {
@@ -513,6 +564,10 @@
     if (activeDraft) {
       const curSess = activeDraft.session_id ?? 0;
       if (sess === curSess && activeDraft.id === line.id) activeDraft = null;
+    }
+    if (line.discarded === true) {
+      if (current === latest) preview();
+      return;
     }
 
     if (interrupted && live.running && latest.lines.length && !needsSession) {
@@ -630,16 +685,28 @@
       makePill("VAD 偵測", vadState, vadState === "ok" ? "就緒" : vadState === "error" ? "缺少模型" : "檢查中")
     );
   }
+  function modelChoiceLabel(mode, prefix) {
+    const tr = health?.translator;
+    const quality = mode === "quality";
+    const kind = quality ? tr?.quality_provider_kind : tr?.live_provider_kind;
+    const style = quality ? tr?.quality_prompt_style : tr?.live_prompt_style;
+    const name = quality ? (tr?.quality_provider_name || "GalTransl-v4-4B") : (tr?.live_provider_name || "Sakura-1.5B");
+    if (!health?.languages || kind !== "ollama" || !["sakura", "galtransl"].includes(style)) return name;
+    const pair = languagePair(prefix);
+    if (pair.source_lang === "ja" && pair.target_lang === defaultTargetLang && !(prefix === "file" && style === "galtransl")) return name;
+    return quality ? "本機自動選擇（精翻）" : "本機自動選擇（即時）";
+  }
+
   function syncModelLabels() {
     const tr = health?.translator;
-    const qualName = tr?.quality_provider_name || "GalTransl-v4-4B";
-    const liveName = tr?.live_provider_name || "Sakura-1.5B";
     for (const selId of ["trMode", "fileMode"]) {
       const sel = $(selId);
-      const qOpt = sel?.querySelector?.('option[value="quality"]');
-      const lOpt = sel?.querySelector?.('option[value="live"]');
-      if (qOpt && qOpt.textContent !== qualName) qOpt.textContent = qualName;
-      if (lOpt && lOpt.textContent !== liveName) lOpt.textContent = liveName;
+      const prefix = selId === "trMode" ? "tr" : "file";
+      for (const mode of ["quality", "live"]) {
+        const option = sel?.querySelector?.('option[value="' + mode + '"]');
+        const label = modelChoiceLabel(mode, prefix);
+        if (option && option.textContent !== label) option.textContent = label;
+      }
     }
     const liveRemote = tr?.live_provider_kind === "openai_compat";
     const qualRemote = tr?.quality_provider_kind === "openai_compat";
@@ -745,12 +812,15 @@
       if (live.dropped_segments) messages.push("已捨棄 " + live.dropped_segments + " 段語音");
       if (live.raw_overflow_count) messages.push("音訊緩衝區溢位 " + live.raw_overflow_count + " 次");
       if (live.degraded_cpu) messages.push("翻譯已改用 CPU，可能較慢。");
+      if (isStreamReviseLive() && live.asr_engine === "sensevoice") {
+        messages.push("請選擇 Nemotron 3.5 串流以試用 StreamRevise。");
+      }
       if (health?.translator?.circuit_open) {
-        messages.push("翻譯暫停，暫時只顯示日文。請確認 Ollama 已啟動，等候自動重試。");
+        messages.push("翻譯暫停，暫時只顯示原文。請確認 Ollama 已啟動，等候自動重試。");
       } else if (health?.translator?.ollama_reachable === false) {
         messages.push("無法連線至 Ollama，請確認服務已啟動。");
       } else if (live.last_translate_fallback || live.error?.startsWith("翻譯失敗")) {
-        messages.push("上一句翻譯失敗，已保留日文。請查看系統診斷。");
+        messages.push("上一句翻譯失敗，已保留原文。請查看系統診斷。");
       }
       if (!failure && live.error && !live.error.startsWith("翻譯失敗")) {
         messages.push("收音或辨識異常，請點選右上角的連線狀態查看診斷。");
@@ -763,11 +833,13 @@
     if (file) write("retry", "連接本機");
   }
   function controls() {
+    syncLanguageOptions();
     const online = available();
     const running = online && live.running;
     const warming = online && live.starting;
     const stopping = pending === "stop";
-    const state = !online ? "離線" : stopping ? "停止中" : warming || pending === "start" ?
+    const switching = pending === "engine";
+    const state = !online ? "離線" : stopping ? "停止中" : switching ? "切換引擎中" : warming || pending === "start" ?
       "預熱中" : running ? "收音中" : live.error ? "發生錯誤" : "待機中";
     write("connectionText", file ? "離線預覽" : "本機" + connectionName[api]);
     $("connection").dataset.state = online ? "ok" : api === "connecting" || file ? "pending" : "error";
@@ -781,9 +853,9 @@
     $("meter").style.setProperty("--level", level + "%");
     $("meter").setAttribute("aria-valuenow", level);
     const otherBusy = globalBusyMode() === "translate" || globalBusyMode() === "job" || globalBusyMode() === "cancelling";
-    $("start").disabled = !online || stopping || (!running && !warming && otherBusy) || (pending === "start" && !warming && !running);
-    $("start").dataset.state = stopping ? "pending" : warming || running ? "live" : "idle";
-    write("startText", stopping ? "停止中…" : warming ? "取消預熱" : running ? "停止收音" :
+    $("start").disabled = !online || stopping || switching || (!running && !warming && otherBusy) || (pending === "start" && !warming && !running);
+    $("start").dataset.state = stopping || switching ? "pending" : warming || running ? "live" : "idle";
+    write("startText", stopping ? "停止中…" : switching ? "切換引擎中…" : warming ? "取消預熱" : running ? "停止收音" :
       pending ? "啟動中…" : otherBusy ? "其他功能忙碌中" : "開始收音");
     const hStop = $("headerStopLive");
     if (hStop) {
@@ -806,10 +878,19 @@
         nemOpt.disabled = !nemAvail;
         nemOpt.textContent = nemAvail ? "Nemotron 3.5 串流（實驗性）" : "Nemotron 3.5（尚未安裝）";
       }
-      if (live.asr_engine && engineSel.value !== live.asr_engine) {
+      if (!switching && live.asr_engine && engineSel.value !== live.asr_engine) {
         engineSel.value = live.asr_engine;
       }
       engineSel.disabled = file || !online || running || warming || !!pending || otherBusy;
+    }
+    for (const id of ["liveSourceLang", "liveTargetLang"]) {
+      if ($(id)) $(id).disabled = file || !online || running || warming || !!pending || otherBusy;
+    }
+    const liveDetected = $("liveDetectedLanguage");
+    if (liveDetected) {
+      const detected = live.detected_source_lang;
+      liveDetected.hidden = !running || live.source_lang !== "auto" || !detected || detected === "auto";
+      if (!liveDetected.hidden) liveDetected.textContent = "偵測 · " + languageLabel(detected);
     }
     syncModelLabels();
     renderEnvHealthBar();
@@ -832,7 +913,6 @@
   let lastTrProviderSig = "";
   let trContextRev = 0;
   let trLastLines = [];
-  let trLastLinesProviderSig = "";
   let glossDraft = {};
 
   function currentTrProviderInfo() {
@@ -843,17 +923,19 @@
     const promptStyle = isQuality ? (tr?.quality_prompt_style || "galtransl") : (tr?.live_prompt_style || "sakura");
     const serverSig = (isQuality ? tr?.quality_endpoint_sig : tr?.live_endpoint_sig) || "";
     const sig = serverSig || (kind + ":" + mode);
-    const name = isQuality
-      ? (tr?.quality_provider_name || tr?.quality_model || "GalTransl-v4-4B")
-      : (tr?.live_provider_name || tr?.live_model || "Sakura-1.5B");
-    return { mode, kind, promptStyle, sig, serverSig, name };
+    const pair = health?.languages ? languagePair("tr") : {
+      source_lang: promptStyle === "general" ? "auto" : "ja",
+      target_lang: defaultTargetLang
+    };
+    return { mode, kind, sig, serverSig, pair, name: modelChoiceLabel(mode, "tr") };
   }
+
+  const trContextKey = (sig, pair) => JSON.stringify([sig, pair.source_lang, pair.target_lang]);
 
   function _clearTrLineSigs() {
     for (const l of trLastLines) {
       if (l) l.provider_sig = "";
     }
-    trLastLinesProviderSig = "";
   }
 
   function _getActiveTrContext() {
@@ -861,13 +943,13 @@
     if (lastTrProviderSig && lastTrProviderSig !== info.sig) {
       // A3 privacy isolation: switching to remote or across remote endpoints never inherits prior context.
       if (info.kind === "openai_compat" || lastTrProviderSig.startsWith("openai_compat:")) {
-        trContextStore.delete(info.sig);
+        trContextStore.clear();
         trContextRev++;
       }
     }
     lastTrProviderSig = info.sig;
-    if (!trContextStore.has(info.sig)) trContextStore.set(info.sig, []);
-    return trContextStore.get(info.sig);
+    const key = trContextKey(info.sig, info.pair);
+    return trContextStore.get(key) || [];
   }
 
   function _setActiveTrContext(sig, list) {
@@ -1017,6 +1099,9 @@
     $("trLiveBusy").hidden = !blocked;
     $("trSubmit").disabled = file || !available() || blocked || trBusy;
     const info = currentTrProviderInfo();
+    for (const id of ["trSourceLang", "trTargetLang"]) {
+      if ($(id)) $(id).disabled = file || !available() || trBusy;
+    }
     const activeCtx = _getActiveTrContext();
     $("trModelHint").textContent = "目前模型：" + info.name;
     $("trCtxInfo").textContent = "上文紀錄：" + activeCtx.length + " 句" + (info.kind === "openai_compat" ? "（遠端隔離）" : "");
@@ -1025,6 +1110,15 @@
     syncModelLabels();
     syncTranslateAvailability();
   };
+  for (const id of ["trSourceLang", "trTargetLang"]) {
+    if ($(id)) $(id).onchange = () => {
+      syncModelLabels();
+      syncTranslateAvailability();
+    };
+  }
+  for (const id of ["fileSourceLang", "fileTargetLang"]) {
+    if ($(id)) $(id).onchange = syncModelLabels;
+  }
   if ($("fileMode")) {
     $("fileMode").onchange = () => {
       syncModelLabels();
@@ -1033,7 +1127,7 @@
   }
   $("trClearCtx").onclick = () => {
     const info = currentTrProviderInfo();
-    _setActiveTrContext(info.sig, []);
+    _setActiveTrContext(trContextKey(info.sig, info.pair), []);
     _clearTrLineSigs();
     trContextRev++;
     syncTranslateAvailability();
@@ -1082,7 +1176,7 @@
     const box = $("trLines");
     box.replaceChildren();
     if (!lines.length) {
-      const empty = element("div", "在左側貼上日文後按「開始翻譯」即可查看逐句結果，每句皆可單獨重譯。");
+      const empty = element("div", "在左側貼上原文後按「開始翻譯」即可查看逐句結果，每句皆可單獨重譯。");
       empty.className = "gloss-empty";
       box.append(empty);
       syncTrStaleUI();
@@ -1094,9 +1188,11 @@
       card.className = "tr-line";
       const jaEl = element("div", line.ja);
       jaEl.className = "tr-line-ja";
-      jaEl.lang = "ja";
+      const source = line.detected_source_lang || line.source_lang;
+      if (source && source !== "auto") jaEl.lang = source;
       const zhEl = element("div", line.zh_tw);
       zhEl.className = "tr-line-zh";
+      if (line.target_lang) zhEl.lang = line.target_lang;
       const bar = document.createElement("div");
       bar.className = "tr-line-bar";
       let warnText = "";
@@ -1145,7 +1241,11 @@
     }
     const mode = info.mode;
     const provSig = info.serverSig;
-    const sourceLang = info.promptStyle === "general" ? "auto" : "ja";
+    const pair = {
+      source_lang: target.source_lang || info.pair.source_lang,
+      target_lang: target.target_lang || info.pair.target_lang
+    };
+    const ctxKey = trContextKey(info.sig, pair);
     const keepCtx = $("trKeepContext").checked;
     const useGloss = $("trUseGlossary").checked;
     const ctxRevAtStart = trContextRev;
@@ -1159,13 +1259,15 @@
       const prior = keepCtx
         ? trLastLines
             .slice(Math.max(0, idx - 6), idx)
-            .filter(l => l.ja && l.zh_tw && l.ok !== false && !l.truncated && l.provider_sig === provSig)
+            .filter(l => l.ja && l.zh_tw && l.ok !== false && !l.truncated && l.provider_sig === provSig &&
+              l.source_lang === target.source_lang && l.target_lang === target.target_lang)
             .map(l => ({ ja: l.ja, zh_tw: l.zh_tw }))
         : [];
       const res = await kernel.translate({
         text: target.ja,
         mode,
-        source_lang: sourceLang,
+        source_lang: target.detected_source_lang || pair.source_lang,
+        ...(health?.languages ? { target_lang: pair.target_lang } : {}),
         context: prior,
         use_glossary: useGloss,
         expected_endpoint_sig: provSig
@@ -1182,14 +1284,14 @@
         };
         renderTrLines(trLastLines);
         if (keepCtx && ctxRevAtStart === trContextRev) {
-          let ctxList = trContextStore.get(provSig) || [];
+          let ctxList = trContextStore.get(ctxKey) || [];
           if (updated.ok !== false && !updated.truncated) {
             const matchIdx = ctxList.findIndex(c => c.ja === target.ja);
             if (matchIdx >= 0) ctxList[matchIdx] = { ja: target.ja, zh_tw: updated.zh_tw };
           } else {
             ctxList = ctxList.filter(c => c.ja !== target.ja);
           }
-          _setActiveTrContext(provSig, ctxList);
+          _setActiveTrContext(ctxKey, ctxList);
         }
         const label = res.provider_name || res.model || (res.mode === "quality" ? "GalTransl-4B" : "Sakura-1.5B");
         const parts = [label, Math.round(res.elapsed_ms) + " ms"];
@@ -1217,7 +1319,7 @@
   $("trSubmit").onclick = async () => {
     const text = $("trInput").value;
     if (!text.trim()) {
-      showTrError("請先輸入或貼上日文文字。");
+      showTrError("請先輸入或貼上原文。");
       return;
     }
     const info = currentTrProviderInfo();
@@ -1228,7 +1330,8 @@
     }
     const mode = info.mode;
     const provSig = info.serverSig;
-    const sourceLang = info.promptStyle === "general" ? "auto" : "ja";
+    const pair = info.pair;
+    const ctxKey = trContextKey(info.sig, pair);
     const keepCtx = $("trKeepContext").checked;
     const useGloss = $("trUseGlossary").checked;
     const ctxSnapshot = keepCtx ? _getActiveTrContext().slice(-6) : [];
@@ -1244,7 +1347,8 @@
       const res = await kernel.translate({
         text,
         mode,
-        source_lang: sourceLang,
+        source_lang: pair.source_lang,
+        ...(health?.languages ? { target_lang: pair.target_lang } : {}),
         context: ctxSnapshot,
         use_glossary: useGloss,
         expected_endpoint_sig: provSig
@@ -1252,25 +1356,27 @@
       const sameRev = ctxRevAtStart === trContextRev;
       const taggedLines = (res.lines || []).map(l => ({
         ...l,
+        source_lang: pair.source_lang,
+        target_lang: res.target_lang || pair.target_lang,
+        detected_source_lang: res.detected_source_lang === "auto" ? "" : res.detected_source_lang,
         provider_sig: sameRev ? provSig : ""
       }));
       trPrevFailed = false;
       renderTrLines(taggedLines);
-      if (sameRev) {
-        trLastLinesProviderSig = provSig;
-        if (keepCtx) {
-          const added = taggedLines
-            .filter(l => l.ja && l.zh_tw && l.ok !== false && !l.truncated)
-            .map(l => ({ ja: l.ja, zh_tw: l.zh_tw }));
-          const prev = trContextStore.get(provSig) || [];
-          _setActiveTrContext(provSig, prev.concat(added).slice(-6));
-        }
-      } else {
-        trLastLinesProviderSig = "";
+      if ($("trOutputTitle")) write("trOutputTitle", languageLabel(res.target_lang || pair.target_lang) + "譯文");
+      if (sameRev && keepCtx) {
+        const added = taggedLines
+          .filter(l => l.ja && l.zh_tw && l.ok !== false && !l.truncated)
+          .map(l => ({ ja: l.ja, zh_tw: l.zh_tw }));
+        const prev = trContextStore.get(ctxKey) || [];
+        _setActiveTrContext(ctxKey, prev.concat(added).slice(-6));
       }
       const gpuInfo = (res.vram_status || []).map(m => m.gpu_pct + "% GPU").join(", ");
       const label = res.provider_name || res.model || (res.mode === "quality" ? "GalTransl-4B" : "Sakura-1.5B");
       const parts = [label, Math.round(res.elapsed_ms) + " ms"];
+      if (pair.source_lang === "auto" && res.detected_source_lang && res.detected_source_lang !== "auto") {
+        parts.push("偵測 · " + languageLabel(res.detected_source_lang));
+      }
       if (res.used_fallback_provider) parts.push("已自動回退本機");
       if (res.degraded_cpu) parts.push("CPU 降級");
       else if (gpuInfo && res.provider_kind === "ollama") parts.push(gpuInfo);
@@ -1345,6 +1451,7 @@
   }
 
   function renderPickedFiles() {
+    syncLanguageOptions();
     const listBox = $("filePickedList");
     const singleBox = $("filePicked");
     if (!pickedFiles.length) {
@@ -1476,6 +1583,9 @@
     $("fileBusyHint").hidden = !blockedByOther;
     const canQueueMore = !fileUploading && !blockedByOther && pickedFiles.length > 0;
     $("fileStart").disabled = file || !available() || !canQueueMore;
+    for (const id of ["fileSourceLang", "fileTargetLang"]) {
+      if ($(id)) $(id).disabled = file || !available() || fileUploading;
+    }
     $("fileStart").textContent = fileUploading && fileUploadProgressText
       ? fileUploadProgressText
       : _hasActiveServerJobs() ? "加入排隊" : (pickedFiles.length > 1 ? `開始批次（${pickedFiles.length}）` : "開始處理");
@@ -1509,7 +1619,7 @@
     }
   }
 
-  function _buildPreviewTableEl(items, kind) {
+  function _buildPreviewTableEl(items, kind, job) {
     const wrap = document.createElement("div");
     wrap.className = "job-preview-scroll";
     const table = document.createElement("table");
@@ -1520,7 +1630,7 @@
     htr.append(
       element("th", kind === "text" ? "行號" : "時間碼"),
       element("th", "原文"),
-      element("th", "繁體中文")
+      element("th", job.target_lang ? languageLabel(job.target_lang) + "譯文" : "譯文")
     );
     thead.append(htr);
     const tbody = document.createElement("tbody");
@@ -1531,8 +1641,10 @@
         : (item.line_number != null ? "L" + item.line_number : "—");
       const tdTime = element("td", firstCell);
       const tdJa = element("td", item.ja || "");
-      tdJa.lang = "ja";
+      const source = job.detected_source_lang || job.source_lang;
+      if (source && source !== "auto") tdJa.lang = source;
       const tdZh = document.createElement("td");
+      if (job.target_lang) tdZh.lang = job.target_lang;
       tdZh.append(element("span", item.zh_tw || ""));
       if (item.error) {
         const errTag = element("span", "⚠ 翻譯失敗（保留原文）");
@@ -1597,6 +1709,16 @@
     } else {
       renderJobGrid();
     }
+  }
+
+  function _jobCardRecord(job) {
+    let rec = jobCardCache.get(job.id);
+    if (!rec) {
+      rec = _createJobCardRecord(job.id);
+      jobCardCache.set(job.id, rec);
+    }
+    rec.job = job;
+    return rec;
   }
 
   function _createJobCardRecord(jobId) {
@@ -1692,6 +1814,7 @@
     REVISION_CONFLICT: "任務狀態已更新，請重新確認。",
     CHECKPOINT_INVALID: "任務記錄損毀，請確認本機備份。",
     INPUT_DAMAGED: "原始檔遺失或已變更，請重新建立任務。",
+    LOCAL_VRAM_LIMIT: "此模型超過檔案翻譯的本機顯存上限 3 GB。請在雲端／模型設定選擇雲端模型後重新提交。",
     QUEUE_FULL: "佇列已滿，請稍後再試。"
   };
 
@@ -1742,8 +1865,8 @@
     }
   }
 
-  function _updateJobCardRecord(rec, job) {
-    rec.job = job;
+  function _updateJobCardRecord(rec) {
+    const job = rec.job;
     const exp = expandedJobs.get(job.id);
     const isOpen = !!exp?.open;
     rec.card.className = isOpen ? "job-card expanded" : "job-card";
@@ -1771,6 +1894,12 @@
     const unit = job.unit_label || (job.kind === "text" ? "非空行" : "句");
     const metaParts = [];
     if (isActive) metaParts.push(STAGE_LABEL[job.stage] || job.stage);
+    if (job.source_lang && job.target_lang) {
+      const source = job.detected_source_lang || job.source_lang;
+      metaParts.push(languageLabel(source) + " → " + languageLabel(job.target_lang));
+    }
+    if (job.asr_name || job.asr_engine) metaParts.push(job.asr_name || job.asr_engine);
+    if (job.translation_model) metaParts.push(job.translation_model);
     if (job.total_items > 0) metaParts.push(`${job.current_item} / ${job.total_items} ${unit}`);
     if (job.stage === "transcribe" && job.processed_ms != null) {
       metaParts.push(timestamp(job.processed_ms) + (job.duration_ms ? " / " + timestamp(job.duration_ms) : ""));
@@ -1778,7 +1907,7 @@
     if (job.failed_cues > 0) metaParts.push(`失敗 ${job.failed_cues} ${unit}`);
     if (job.truncated_cues > 0) metaParts.push(`截斷 ${job.truncated_cues} ${unit}`);
     if (job.elapsed_ms > 0) metaParts.push(`${(job.elapsed_ms / 1000).toFixed(1)}s`);
-    if (job.error) metaParts.push(job.error);
+    if (job.error) metaParts.push(jobMessages[job.error_code] || job.error);
     const nextMeta = metaParts.join(" · ");
     rec.metaEl.hidden = !nextMeta;
     if (rec.metaEl.textContent !== nextMeta) rec.metaEl.textContent = nextMeta;
@@ -1825,7 +1954,7 @@
         const nextItemsSig = `${job.result_revision}:${exp.kind}:${exp.items.length}:${exp.items[exp.items.length - 1]?.id ?? ""}`;
         if (rec.itemsSig !== nextItemsSig) {
           rec.itemsSig = nextItemsSig;
-          rec.pTableSlot.replaceChildren(_buildPreviewTableEl(exp.items, exp.kind));
+          rec.pTableSlot.replaceChildren(_buildPreviewTableEl(exp.items, exp.kind, job));
         }
         const rem = exp.total - exp.items.length;
         rec.pMoreBtn.hidden = !(rem > 0);
@@ -1999,12 +2128,8 @@
         const btn = element("button", label);
         btn.type = "button";
         btn.className = "outline job-action";
-        btn.onclick = () => {
-          let rec = jobCardCache.get(job.id);
-          if (!rec) { rec = { job, pending: false }; jobCardCache.set(job.id, rec); }
-          else rec.job = job;
-          return changeJob(rec, action);
-        };
+        btn.disabled = !!jobCardCache.get(job.id)?.pending;
+        btn.onclick = () => changeJob(_jobCardRecord(job), action);
         acts.append(btn);
       }
       row.append(main, acts);
@@ -2075,12 +2200,8 @@
 
     const orderedCards = [];
     for (const job of visible) {
-      let rec = jobCardCache.get(job.id);
-      if (!rec) {
-        rec = _createJobCardRecord(job.id);
-        jobCardCache.set(job.id, rec);
-      }
-      _updateJobCardRecord(rec, job);
+      const rec = _jobCardRecord(job);
+      _updateJobCardRecord(rec);
       orderedCards.push(rec.card);
     }
 
@@ -2259,7 +2380,8 @@
       mode: $("fileMode").value,
       asr_mode: $("fileAsrMode").value,
       use_glossary: String($("fileUseGlossary").checked),
-      encoding: $("fileEncoding").value
+      encoding: $("fileEncoding").value,
+      ...(health?.languages ? languagePair("file") : {})
     };
     const expectedSig = batchSettings.mode === "live"
       ? (health?.translator?.live_endpoint_sig || "")
@@ -2314,10 +2436,7 @@
         try {
           const params = {
             filename: f.name,
-            mode: batchSettings.mode,
-            asr_mode: batchSettings.asr_mode,
-            use_glossary: batchSettings.use_glossary,
-            encoding: batchSettings.encoding,
+            ...batchSettings,
             client_request_id: reqId,
             expected_instance_id: lastInstanceId,
             expected_endpoint_sig: expectedSig
@@ -2608,7 +2727,7 @@
   $("glossAdd").onclick = () => {
     const src = $("glossSrc").value.trim();
     const dst = $("glossDst").value.trim();
-    if (!src || !dst) return toast("請填寫日文原詞與繁中譯名");
+    if (!src || !dst) return toast("請填寫原文詞語與繁中譯名");
     glossDraft[src] = dst;
     $("glossSrc").value = "";
     $("glossDst").value = "";
@@ -2681,17 +2800,22 @@
     if (action === "start") {
       const liveSig = health?.translator?.live_endpoint_sig || "";
       const instId = health?.instance_id || "";
-      const stopGen = health?.live?.stop_generation;
+      let stopGen = health?.live?.stop_generation;
       if (!liveSig || !instId || !Number.isSafeInteger(stopGen) || stopGen < 0) {
         kernel.retry();
         failure = "正在同步最新收音狀態與模型端點，請稍候再按開始收音。";
         controls();
         return;
       }
+      // Stop or engine selection can return before the next health snapshot.
+      if (live.instance_id === instId && Number.isSafeInteger(live.stop_generation)) {
+        stopGen = Math.max(stopGen, live.stop_generation);
+      }
       startPayload = {
         expected_endpoint_sig: liveSig,
         expected_stop_gen: stopGen,
-        expected_instance_id: instId
+        expected_instance_id: instId,
+        ...(health?.languages ? languagePair("live") : {})
       };
     }
     const id = ++actionId;
@@ -2735,15 +2859,18 @@
   }
   if ($("liveEngine")) {
     $("liveEngine").onchange = async () => {
+      if ($("liveEngine").disabled) return;
       const target = $("liveEngine").value;
+      pending = "engine";
+      controls();
       try {
-        const res = await kernel.setLiveEngine(target);
-        live = res;
+        await kernel.setLiveEngine(target);
         toast("已切換辨識引擎為 " + (target === "nemotron" ? "Nemotron 3.5 串流" : "SenseVoice"));
-        controls();
       } catch (err) {
         toast("切換引擎失敗：" + err.message);
-        if (live.asr_engine) $("liveEngine").value = live.asr_engine;
+      } finally {
+        pending = "";
+        controls();
       }
     };
   }
@@ -2884,10 +3011,10 @@
   }
 
   function _renderProviderSelects() {
-    const opts = provState.profiles.map(p => new Option(p.name || p.id, p.id));
-    $("provLiveSelect").replaceChildren(...opts.map(o => o.cloneNode(true)));
-    $("provQualitySelect").replaceChildren(...opts.map(o => o.cloneNode(true)));
-    $("provEditSelect").replaceChildren(...opts.map(o => o.cloneNode(true)));
+    const option = p => new Option(p.name || p.id, p.id);
+    $("provLiveSelect").replaceChildren(...provState.profiles.map(option));
+    $("provQualitySelect").replaceChildren(...provState.profiles.filter(p => p.prompt_style !== "streamrevise").map(option));
+    $("provEditSelect").replaceChildren(...provState.profiles.map(option));
     $("provLiveSelect").value = provState.live_profile;
     $("provQualitySelect").value = provState.quality_profile;
   }

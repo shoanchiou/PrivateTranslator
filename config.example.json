@@ -83,6 +83,32 @@
         "builtin": true
       },
       {
+        "id": "local_index_translate",
+        "name": "Index-Translate-2B",
+        "kind": "ollama",
+        "base_url": "http://127.0.0.1:11434",
+        "model": "privatetranslator/index-translate-2b:q4_k_m",
+        "prompt_style": "index_translate",
+        "timeout_sec": 30.0,
+        "live_timeout_sec": 8.0,
+        "num_ctx": 2048,
+        "fallback_to_local": false,
+        "builtin": true
+      },
+      {
+        "id": "local_streamrevise",
+        "name": "Hy-MT3 StreamRevise",
+        "kind": "ollama",
+        "base_url": "http://127.0.0.1:11434",
+        "model": "privatetranslator/hy-mt3-streamrevise:q4_k_m",
+        "prompt_style": "streamrevise",
+        "timeout_sec": 30.0,
+        "live_timeout_sec": 8.0,
+        "num_ctx": 2048,
+        "fallback_to_local": false,
+        "builtin": true
+      },
+      {
         "id": "modal_remote",
         "name": "Sakura-14B",
         "kind": "openai_compat",

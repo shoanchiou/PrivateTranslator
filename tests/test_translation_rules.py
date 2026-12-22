@@ -28,6 +28,12 @@ class TranslationRuleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _split_long_line("abcdefg", 3)
 
+    def test_latin_word_boundaries_survive_chunking(self):
+        source = "The meeting starts at eight, please bring the agenda."
+        chunks = _split_long_line(source, 20)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual("".join(chunks), source)
+
     def test_echo_including_short_repeat(self):
         history = [("また明日", "明天再見"), ("はい", "好")]
         self.assertTrue(_echoes_history("明天再見，我走了", history, "行きます"))

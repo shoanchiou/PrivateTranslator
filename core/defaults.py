@@ -7,6 +7,28 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+INDEX_PROFILE_ID = "local_index_translate"
+STREAMREVISE_PROFILE_ID = "local_streamrevise"
+MULTILINGUAL_LOCAL_PROFILES = [
+    {
+        "id": profile_id,
+        "name": name,
+        "kind": "ollama",
+        "base_url": "http://127.0.0.1:11434",
+        "model": model,
+        "prompt_style": style,
+        "timeout_sec": 30.0,
+        "live_timeout_sec": 8.0,
+        "num_ctx": 2048,
+        "fallback_to_local": False,
+        "builtin": True,
+    }
+    for profile_id, name, model, style in (
+        (INDEX_PROFILE_ID, "Index-Translate-2B", "privatetranslator/index-translate-2b:q4_k_m", "index_translate"),
+        (STREAMREVISE_PROFILE_ID, "Hy-MT3 StreamRevise", "privatetranslator/hy-mt3-streamrevise:q4_k_m", "streamrevise"),
+    )
+]
+
 DEFAULT_PROFILES: list[dict[str, Any]] = [
     {
         "id": "local_sakura",
@@ -34,6 +56,7 @@ DEFAULT_PROFILES: list[dict[str, Any]] = [
         "fallback_to_local": False,
         "builtin": True,
     },
+    *MULTILINGUAL_LOCAL_PROFILES,
     {
         "id": "modal_remote",
         "name": "Sakura-14B",

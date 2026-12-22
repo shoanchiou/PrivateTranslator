@@ -11,6 +11,7 @@ import av
 import numpy as np
 
 from core.asr import ASREngine
+from core.offline_asr import OfflineFileASR
 from core.subtitles import Cue
 from core.vad import AudioSegment, FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE, SileroVAD
 
@@ -75,6 +76,10 @@ def extract_and_transcribe_media(
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[int, int | None, int], None] | None = None,
     segment_handler: Callable[[AudioSegment, Callable[[], str]], str] | None = None,
+    *,
+    multilingual: bool = False,
+    on_asr_selection: Callable[[str, str], None] | None = None,
+    asr_selection: tuple[str, str] | None = None,
 ) -> tuple[list[Cue], int | None]:
     """Decode local media streamingly into 16 kHz mono PCM, segment via isolated SileroVAD, and transcribe immediately."""
     media_path = Path(path)
@@ -98,11 +103,20 @@ def extract_and_transcribe_media(
     pending_seg: AudioSegment | None = None
     processed_ms = 0
     total_duration_ms: int | None = None
+    router = OfflineFileASR(asr) if multilingual else None
+    selection = asr_selection
+    if router is not None and selection is not None:
+        router.validate_selection(*selection)
+    probes: list[AudioSegment] = []
 
-    def _emit_segment(seg: AudioSegment) -> None:
+    def _recognize_segment(seg: AudioSegment) -> None:
         nonlocal processed_ms
         _check_cancel(cancel_event)
+
         def recognize():
+            if router is not None and selection is not None:
+                selected_lang, engine = selection
+                return router.transcribe_pcm(seg.pcm_16k, engine=engine, language=selected_lang).strip()
             return asr.transcribe_pcm(seg.pcm_16k, language=language, beam_size=beam_size).strip()
 
         text = segment_handler(seg, recognize) if segment_handler else recognize()
@@ -118,6 +132,33 @@ def extract_and_transcribe_media(
         processed_ms = max(processed_ms, seg.end_ms)
         if on_progress is not None:
             on_progress(processed_ms, total_duration_ms, len(cues))
+
+    def _choose_recognizer(source: str) -> None:
+        nonlocal selection
+        assert router is not None
+        _check_cancel(cancel_event)
+        selection = (source, router.select(source, asr_mode))
+        if on_asr_selection is not None:
+            on_asr_selection(*selection)
+
+    def _finish_probe() -> None:
+        assert router is not None
+        _check_cancel(cancel_event)
+        sample = np.concatenate([seg.pcm_16k[:8 * SAMPLE_RATE] for seg in probes])[:8 * SAMPLE_RATE]
+        _choose_recognizer(router.detect_language(sample))
+        for item in probes:
+            _recognize_segment(item)
+        probes.clear()
+
+    def _emit_segment(seg: AudioSegment) -> None:
+        if router is not None and selection is None:
+            if language == "auto":
+                probes.append(seg)
+                if len(probes) >= 3 or sum(item.pcm_16k.size for item in probes) >= 3 * SAMPLE_RATE:
+                    _finish_probe()
+                return
+            _choose_recognizer(language)
+        _recognize_segment(seg)
 
     def _push_segment(seg: AudioSegment) -> None:
         nonlocal pending_seg
@@ -266,6 +307,8 @@ def extract_and_transcribe_media(
         if pending_seg is not None:
             _emit_segment(pending_seg)
             pending_seg = None
+        if probes:
+            _finish_probe()
 
         if on_progress is not None:
             on_progress(actual_end_ms, total_duration_ms, len(cues))

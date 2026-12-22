@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 
 from core.job_exports import FORMAT_LABELS, build_format_specs_for_source, sort_primary_first
+from core.languages import DEFAULT_TARGET_LANG
+from core.offline_asr import ASR_NAMES
 from core.job_files import JOB_ID, file_hash
 from core.job_models import ACTIVE_STATUSES, JobError, JobRecord
 
@@ -93,7 +95,8 @@ def _available_formats(job):
         ]
     disk_by_key = {o["key"]: o for o in job.outputs}
     out = []
-    for key, label, dl_name, out_fmt, out_mode in build_format_specs_for_source(job.source_format, job.safe_stem):
+    target_lang = job.policy.get("target_lang", DEFAULT_TARGET_LANG)
+    for key, label, dl_name, out_fmt, out_mode in build_format_specs_for_source(job.source_format, job.safe_stem, target_lang):
         disk = disk_by_key.get(key)
         if disk:
             out.append({
@@ -120,10 +123,17 @@ def _available_formats(job):
 
 def project(job, instance, *, detail=False):
     data = job.to_dict() if detail else job.to_summary()
+    if job.policy.get("version") == 2:
+        data.update(
+            detected_source_lang=job.detected_source_lang,
+            asr_engine=job.asr_engine,
+            asr_name=ASR_NAMES.get(job.asr_engine),
+            translation_model=job.policy["profile"]["model"],
+        )
     return {
         **data, **capabilities(job), "instance_id": instance, "schema_version": 1,
         "revision": job.revision, "result_revision": job.result_revision,
-        "source_lang": job.policy.get("source_lang"), "target_lang": "zh-TW",
+        "source_lang": job.policy.get("source_lang"), "target_lang": job.policy.get("target_lang", DEFAULT_TARGET_LANG),
         "run_kind": job.run_kind, "published_version": job.published_version,
         "available_formats": _available_formats(job),
         "checkpoint": {"event_seq": job.checkpoint_seq, "last_cue_id": job.last_cue_id,

@@ -564,6 +564,7 @@ class SubtitleOverlay(QWidget):
         self._live_endpoint_sig = ""
         self._live_provider_kind = ""
         self._live_provider_name = ""
+        self._live_language_args: dict[str, str] = {}
         self._stop_gen: int | None = None
         self._server_instance_id = ""
         self._last_status_style: tuple[str, str] | None = None
@@ -1154,6 +1155,10 @@ class SubtitleOverlay(QWidget):
             if int(existing.get("session_id") or 0) == sess and int(existing.get("id") or 0) == cid:
                 ex_state = existing.get("state")
                 ex_rev = int(existing.get("revision") or 0)
+                if state == "final" and data.get("discarded") is True:
+                    if ex_state != "final" and rev >= ex_rev:
+                        self._entries.pop(idx)
+                    return
                 if ex_state == "final" and state != "final":
                     return
                 if rev and ex_rev and rev < ex_rev and state != "final":
@@ -1164,6 +1169,9 @@ class SubtitleOverlay(QWidget):
                     merged["zh_tw"] = existing["zh_tw"]
                 self._entries[idx] = merged
                 return
+
+        if data.get("discarded") is True:
+            return
 
         if len(self._entries) >= self._max_entries and cid < int(self._entries[0].get("id") or 0):
             # Already outside visible window; do not resurface an old final as the newest caption.
@@ -1303,6 +1311,7 @@ class SubtitleOverlay(QWidget):
             self._toggle_btn.setText("▶ 開始")
 
     def _on_health(self, data: dict) -> None:
+        live_snap = None
         if isinstance(data, dict):
             if data.get("instance_id"):
                 self._server_instance_id = str(data["instance_id"])
@@ -1316,6 +1325,20 @@ class SubtitleOverlay(QWidget):
         self._live_provider_kind = str(tr.get("live_provider_kind") or "")
         self._live_provider_name = str(tr.get("live_provider_name") or tr.get("live_model") or "")
         is_remote = self._live_provider_kind == "openai_compat"
+        catalog = data.get("languages")
+        self._live_language_args = {}
+        if isinstance(catalog, dict) and isinstance(live_snap, dict):
+            style = tr.get("live_prompt_style")
+            source = live_snap.get("source_lang") if live_snap.get("language_selection") else "auto"
+            target_lang = live_snap.get("target_lang") or "zh-TW"
+            available = catalog.get("live", {}).get(live_snap.get("asr_engine"), ())
+            if source not in available:
+                source = "auto"
+            if is_remote and style in ("sakura", "galtransl"):
+                source, target_lang = "ja", "zh-TW"
+            if style == "streamrevise" and target_lang not in ("zh", "zh-TW", "ja", "en"):
+                target_lang = "zh-TW"
+            self._live_language_args = {"source_lang": source, "target_lang": target_lang}
         if hasattr(self, "_cloud_lbl"):
             self._cloud_lbl.setVisible(is_remote)
             if is_remote:
@@ -1345,7 +1368,8 @@ class SubtitleOverlay(QWidget):
             self._toggle_btn.setEnabled(True)
             self._status_lbl.setText("預熱中…")
         target = "/v1/live/stop" if is_stopping else "/v1/live/start"
-        start_payload = {"expected_endpoint_sig": sig, "expected_stop_gen": stop_gen}
+        start_payload = {"expected_endpoint_sig": sig, "expected_stop_gen": stop_gen,
+                         **getattr(self, "_live_language_args", {})}
         if inst_id:
             start_payload["expected_instance_id"] = inst_id
 

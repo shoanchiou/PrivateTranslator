@@ -99,13 +99,24 @@ def _check_public(value):
 def _validate_config(config):
     _require(set(config) == {"version", "source_lang", "target_lang", "mode", "asr_mode", "encoding",
                              "profile", "fallback", "history_turns", "opencc", "asr", "glossary"})
-    _require(config["version"] == 1 and config["target_lang"] == "zh-TW")
+    styles = {"sakura", "general", "galtransl"}
+    if config["version"] == 2:
+        from core.languages import normalize_source_language, normalize_target_language
+
+        try:
+            _require(config["source_lang"] == normalize_source_language(config["source_lang"]))
+            _require(config["target_lang"] == normalize_target_language(config["target_lang"]))
+        except ValueError as exc:
+            raise JobError("BUNDLE_INVALID") from exc
+        styles.add("index_translate")
+    else:
+        _require(config["version"] == 1 and config["target_lang"] == "zh-TW")
     _require(isinstance(config["profile"], dict))
     for profile in (config["profile"], config["fallback"]):
         if profile is None:
             continue
         _require(set(profile) == {"id", "kind", "endpoint", "model", "style", "num_ctx", "system", "options"})
-        _require(profile["kind"] in {"ollama", "openai_compat"} and profile["style"] in {"sakura", "general", "galtransl"})
+        _require(profile["kind"] in {"ollama", "openai_compat"} and profile["style"] in styles)
         _require(isinstance(profile["endpoint"], str) and not any(ch in profile["endpoint"] for ch in "?#@"))
         for opts in profile["options"]:
             _require(set(opts) <= {"temperature", "top_p", "repeat_penalty", "repeat_last_n", "num_predict"})

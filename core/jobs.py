@@ -31,7 +31,7 @@ from core.job_exports import (
     write_bytes,
 )
 from core.job_files import RESERVED, canonical, digest, replace
-from core.job_policy import check_policy, glossary, make_policy, read_snapshot, snapshot
+from core.job_policy import check_policy, glossary, make_policy, new_policy_version, read_snapshot, snapshot
 from core.job_store import JobStore
 from core.job_models import (
     JobError,
@@ -328,7 +328,9 @@ class JobManager:
         if any(o.get("key") == key for o in disk_files):
             return None
         spec = next(
-            (s for s in build_format_specs_for_source(job.source_format, job.safe_stem) if s[0] == key),
+            (s for s in build_format_specs_for_source(
+                job.source_format, job.safe_stem, job.policy.get("target_lang", "zh-TW"),
+            ) if s[0] == key),
             None,
         )
         if spec is None:
@@ -568,6 +570,7 @@ class JobManager:
         expected_endpoint_sig: str | None = None,
         source_lang: str | None = None,
         declared_input_sha256: str | None = None,
+        target_lang: str | None = None,
     ) -> dict[str, Any]:
         if self._shutting_down:
             raise ServiceShuttingDownError("服務正在關閉，暫停接收新任務")
@@ -593,8 +596,11 @@ class JobManager:
         req_id = client_request_id
         if req_id is not None and not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", req_id):
             raise JobError("INVALID_REQUEST_ID", status=400)
-        request_sha = digest(canonical([display_name, content_length, mode, asr_mode, enc, use_glossary,
-                                        source_lang, expected_endpoint_sig, declared_input_sha256]))
+        request_fields = [display_name, content_length, mode, asr_mode, enc, use_glossary,
+                          source_lang, expected_endpoint_sig, declared_input_sha256]
+        if target_lang is not None:
+            request_fields.append(target_lang)
+        request_sha = digest(canonical(request_fields))
         if req_id:
             previous = self.by_request(req_id)
             if previous:
@@ -614,7 +620,8 @@ class JobManager:
         if free_bytes < required_free:
             raise InsufficientStorageError("磁碟剩餘空間不足，無法儲存上傳檔案與輸出成品")
 
-        actual_sig = self.translator.get_profile_for_mode(mode).endpoint_signature()
+        selected_profile = self.translator.get_profile_for_mode(mode)
+        actual_sig = selected_profile.endpoint_signature()
         if expected_endpoint_sig is not None and actual_sig != expected_endpoint_sig:
             self._ensure_job_session()
             self._maybe_release_session()
@@ -654,11 +661,13 @@ class JobManager:
                 expected_endpoint_sig=expected_endpoint_sig,
                 unit_label=unit_label,
             )
-            if self.store:
-                job.policy = make_policy(self.cfg, self.translator, job, source_lang)
+            version = new_policy_version(selected_profile, source_lang, target_lang)
+            if self.store or version == 2:
+                job.policy = make_policy(self.cfg, self.translator, job, source_lang, target_lang, version=version)
                 if job.policy["profile"]["kind"] == "openai_compat" and not expected_endpoint_sig:
                     raise JobError("REMOTE_CONFIRM_REQUIRED")
                 job.expected_endpoint_sig = actual_sig
+            if self.store:
                 input_path = self.store.input_path(job)
                 tmp_path = input_path.with_suffix(".upload.tmp")
             self._jobs[job_id] = job

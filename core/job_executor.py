@@ -6,6 +6,7 @@ import logging
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 from core import job_checkpoints, load_glossary
@@ -16,9 +17,10 @@ from core.asr import ASREngine
 from core.job_exports import export_document, safe_rmdir_if_empty, safe_unlink
 from core.job_models import ERROR_LOG_LIMIT, JobError, JobRecord
 from core.job_policy import check_policy, read_snapshot
+from core.languages import DEFAULT_TARGET_LANG, detect_text_language
 from core.media import MediaCancelledError, extract_and_transcribe_media
 from core.subtitles import SubtitleDocument, parse_document
-from core.translator import EndpointMismatchError, Translator
+from core.translator import EndpointMismatchError, FileModelBudgetError, Translator
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +44,7 @@ class JobExecutor:
         job_dir = Path(job.output_dir)
         committed = False
         loop = asyncio.get_running_loop()
+        multilingual = job.policy.get("version") == 2
 
         try:
             # --- Stage 1: Parse or Streaming Transcribe ---
@@ -56,9 +59,21 @@ class JobExecutor:
             elif job.kind == "media":
                 job.stage = "transcribe"
                 job.progress = 0.0
-                language = str(self.cfg.get("asr", {}).get("language", "ja"))
+                language = (job.policy["source_lang"] if multilingual else
+                            str(self.cfg.get("asr", {}).get("language", "ja")))
 
                 replay = SegmentReplay(self.store, job) if self.store else None
+
+                async def _save_asr_selection(detected: str, engine: str) -> None:
+                    async with self.lock:
+                        self._stop(job)
+                        job.detected_source_lang = detected
+                        job.asr_engine = engine
+                        if self.store:
+                            await self.store.save(job)
+
+                def _on_asr_selection(detected: str, engine: str) -> None:
+                    asyncio.run_coroutine_threadsafe(_save_asr_selection(detected, engine), loop).result()
 
                 def _apply_progress(proc_ms: int, dur_ms: int | None, cue_count: int) -> None:
                     job.processed_ms = proc_ms
@@ -66,8 +81,7 @@ class JobExecutor:
                     job.current_item = cue_count
                     job.progress = min(0.99, proc_ms / dur_ms) if (dur_ms and dur_ms > 0) else None
 
-                cues, dur_ms = await loop.run_in_executor(
-                    self._media_executor,
+                audio_task = partial(
                     extract_and_transcribe_media,
                     input_path,
                     self.cfg,
@@ -78,6 +92,11 @@ class JobExecutor:
                     lambda *args: loop.call_soon_threadsafe(_apply_progress, *args),
                     replay,
                 )
+                if multilingual:
+                    frozen = (job.detected_source_lang or "auto", job.asr_engine) if job.asr_engine else None
+                    audio_task = partial(audio_task, multilingual=True, asr_selection=frozen,
+                                         on_asr_selection=_on_asr_selection)
+                cues, dur_ms = await loop.run_in_executor(self._media_executor, audio_task)
                 if replay:
                     await self.store.call(replay.finish)
                     await asyncio.to_thread(self.store.verify_input, job)
@@ -97,6 +116,10 @@ class JobExecutor:
                     raise JobError("INPUT_DAMAGED")
                 doc = await asyncio.to_thread(parse_document, raw_bytes, job.source_format, job.encoding)
                 job.detected_encoding = doc.detected_encoding
+                if multilingual and not job.detected_source_lang:
+                    lang = job.policy["source_lang"]
+                    sample = "\n".join(cue.text[:512] for cue in doc.cues[:16])
+                    job.detected_source_lang = await asyncio.to_thread(detect_text_language, sample) if lang == "auto" else lang
 
             if job._cancel_event.is_set() or job._shutdown_event.is_set() or job._pause_event.is_set():
                 raise MediaCancelledError("任務已取消")
@@ -132,7 +155,12 @@ class JobExecutor:
             job.error = None
         except Exception as exc:
             job.transition("failed")
-            job.error_code = exc.code if isinstance(exc, JobError) else "EXECUTION_FAILED"
+            if isinstance(exc, JobError):
+                job.error_code = exc.code
+            elif isinstance(exc, FileModelBudgetError):
+                job.error_code = "LOCAL_VRAM_LIMIT"
+            else:
+                job.error_code = "EXECUTION_FAILED"
             job.error = job.error_code if self.store else (str(exc) or repr(exc))
             job.recoverable = bool(self.store and job.input_sha256)
             logger.error("Job %s failed (%s)", job.id, type(exc).__name__)
@@ -153,6 +181,9 @@ class JobExecutor:
         job.failed_cues = job.truncated_cues = 0
         job.failed_line_numbers = []
         job.errors = []
+        multilingual = job.policy.get("version") == 2
+        profile = None
+        target_lang = DEFAULT_TARGET_LANG
         if self.store:
             terms = await asyncio.to_thread(read_snapshot, self.store, job)
             results, targets = await self.store.call(job_checkpoints.restore, self.store, job, doc)
@@ -168,6 +199,12 @@ class JobExecutor:
                 raise EndpointMismatchError("Provider changed")
             language = (str(self.cfg.get("asr", {}).get("language", "ja")).strip().lower() or "ja"
                         if job.kind == "media" else "auto" if profile.prompt_style == "general" else "ja")
+        if multilingual:
+            profile = self.translator.get_profile(job.policy["profile"]["id"])
+            if profile is None:
+                raise JobError("CONFIG_MISMATCH")
+            language = job.detected_source_lang or job.policy["source_lang"]
+            target_lang = job.policy["target_lang"]
         history = deque(maxlen=max(0, turns))
         prepared = False
         for position, cue in enumerate(doc.cues, 1):
@@ -185,7 +222,10 @@ class JobExecutor:
                         if not prepared:
                             if self.store:
                                 check_policy(self.cfg, self.translator, job)
-                            await self.translator.prepare_mode(job.mode)
+                            if multilingual:
+                                await self.translator.prepare_mode(job.mode, profile=profile, for_file=True)
+                            else:
+                                await self.translator.prepare_mode(job.mode)
                             prepared = True
                         self._stop(job)
                         if self.store:
@@ -193,7 +233,8 @@ class JobExecutor:
                         result = await self.translator.translate_line(
                             src=sub.strip(), mode=job.mode, history=history.copy(), glossary_snapshot=terms,
                             use_glossary=job.use_glossary, source_lang=language,
-                            **({"execution_policy": job.policy} if self.store else {}),
+                            **({"execution_policy": job.policy} if self.store or multilingual else {}),
+                            **({"profile": profile, "target_lang": target_lang} if multilingual else {}),
                         )
                     event = make_event(job, cue.id, i, sub, result, event["attempt"] + 1 if event else 1,
                                        i == len(lines) - 1)

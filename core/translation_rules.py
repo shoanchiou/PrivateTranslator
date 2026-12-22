@@ -16,7 +16,7 @@ _WRAP_QUOTES = (
     ("『", "』"),
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？…!?])")
-_CLAUSE_SPLIT_RE = re.compile(r"(?<=[、，；,;])\s*|\s+")
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[、，；,;])|(?<=\s)(?=\S)")
 _RUNAWAY_CHAR_RE = re.compile(r"([^\s…。.!！?？~〜ー―\-])\1{9,}")
 _RUNAWAY_UNIT_RE = re.compile(r"([^\s…。.!！?？~〜ー―\-]{1,16}?)\1{4,}")
 _COMPACT_WS_RE = re.compile(r"\s+")

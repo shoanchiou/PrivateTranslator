@@ -1,6 +1,7 @@
 PyAudioWPatch
 soxr
 numpy
+py3langid==0.3.0
 onnxruntime
 sherpa-onnx
 faster-whisper

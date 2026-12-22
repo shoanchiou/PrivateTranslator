@@ -106,8 +106,10 @@ h2 { font-size:18px; letter-spacing:.02em }
   margin-top:11px; height:7px; background:linear-gradient(to right,#22a779 var(--level,0%),#e6e9ec 0);
   mask:repeating-linear-gradient(to right,#000 0 calc(2.5% - 2px),transparent 0 2.5%);
 }
-.language { border-bottom:1px solid var(--line); padding-bottom:clamp(14px,1.4vw,21px) }
-.language svg+svg { margin:0 4px; color:#85909b }
+.language { border-bottom:1px solid var(--line); padding-bottom:clamp(14px,1.4vw,21px); flex-wrap:wrap }
+.language select { height:32px; flex:1 1 0; min-width:0; padding:0 6px }
+.language select+svg { color:#85909b }
+.language .tr-meta { flex-basis:100% }
 #showOriginal {
   appearance:none; margin:0; width:40px; height:23px; padding:3px; cursor:pointer;
   border-radius:20px; background:#acb2ba;
@@ -527,9 +529,14 @@ details.adv-box dl { margin:0; font-size:13px }
       </div>
       <div class="language row">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 12h18"/></svg>
-        日文
+        <select id="liveSourceLang" class="outline" aria-label="即時來源語言">
+          <option value="auto">自動偵測</option>
+        </select>
         <svg viewBox="0 0 24 24" role="img" aria-label="翻譯為"><path d="M3 12h17m-6-6 6 6-6 6"/></svg>
-        繁體中文（台灣）
+        <select id="liveTargetLang" class="outline" aria-label="即時目標語言">
+          <option value="zh-TW">繁體中文（台灣）</option>
+        </select>
+        <span id="liveDetectedLanguage" class="tr-meta" hidden></span>
       </div>
       <div class="row spread" id="liveEngineRow">
         辨識引擎
@@ -606,7 +613,7 @@ details.adv-box dl { margin:0; font-size:13px }
     </div>
     <div class="table-wrap">
       <table aria-label="字幕紀錄" translate="no">
-        <thead><tr><th>時間碼</th><th>日文原文</th><th>繁體中文</th><th aria-label="複製"></th></tr></thead>
+        <thead><tr><th>時間碼</th><th>原文</th><th>譯文</th><th aria-label="複製"></th></tr></thead>
         <tbody id="rows"></tbody>
       </table>
       <div id="empty" class="row">
@@ -619,12 +626,18 @@ details.adv-box dl { margin:0; font-size:13px }
   <section id="translateView" class="tr-grid" aria-label="文字精翻" hidden>
     <div class="panel tr-pane">
       <div class="row spread">
-        <h2>日文原文</h2>
+        <h2>原文</h2>
         <div class="row" style="gap:6px"><span id="trCloudTag" class="cloud-pill" hidden>雲端</span><span id="trModelHint" class="tr-meta">目前模型：GalTransl-v4-4B</span></div>
       </div>
       <div id="trLiveBusy" class="tr-hint" hidden>即時字幕運行中（共用 GPU 顯存），停止收音後才能使用文字精翻。</div>
-      <textarea id="trInput" class="tr-textarea" lang="ja" placeholder="貼上日文對白、台詞或多段落文字（空白行會保留）…"></textarea>
+      <textarea id="trInput" class="tr-textarea" placeholder="貼上對白、台詞或多段落文字（空白行會保留）…"></textarea>
       <div class="tr-opts">
+        <select id="trSourceLang" aria-label="文字來源語言">
+          <option value="auto">來源 · 自動偵測</option>
+        </select>
+        <select id="trTargetLang" aria-label="文字目標語言">
+          <option value="zh-TW">目標 · 繁體中文（台灣）</option>
+        </select>
         <select id="trMode" aria-label="翻譯模型">
           <option value="quality">GalTransl-v4-4B</option>
           <option value="live">Sakura-1.5B</option>
@@ -640,7 +653,7 @@ details.adv-box dl { margin:0; font-size:13px }
     </div>
     <div class="panel tr-pane">
       <div class="row spread">
-        <h2>繁體中文譯文</h2>
+        <h2 id="trOutputTitle">譯文</h2>
         <div class="row">
           <span id="trStats" class="tr-meta">尚未翻譯</span>
           <button id="trCopyAll" class="outline" type="button" disabled>複製全部</button>
@@ -649,7 +662,7 @@ details.adv-box dl { margin:0; font-size:13px }
       <div id="trError" class="tr-hint" hidden></div>
       <div id="trPrevNote" class="tr-prev-note" hidden></div>
       <div id="trLines" class="tr-lines">
-        <div class="gloss-empty">在左側貼上日文後按「開始翻譯」即可查看逐句結果，每句皆可單獨重譯。</div>
+        <div class="gloss-empty">在左側貼上原文後按「開始翻譯」即可查看逐句結果，每句皆可單獨重譯。</div>
       </div>
     </div>
   </section>
@@ -672,14 +685,20 @@ details.adv-box dl { margin:0; font-size:13px }
       </div>
       <div id="filePickedList" class="picked-list" hidden></div>
       <div class="tr-opts">
+        <select id="fileSourceLang" aria-label="檔案來源語言">
+          <option value="auto">來源 · 自動偵測</option>
+        </select>
+        <select id="fileTargetLang" aria-label="檔案目標語言">
+          <option value="zh-TW">目標 · 繁體中文（台灣）</option>
+        </select>
         <select id="fileMode" aria-label="翻譯模型">
           <option value="quality">GalTransl-v4-4B</option>
           <option value="live">Sakura-1.5B</option>
         </select>
         <label id="fileAsrWrap" class="row" hidden>
           <select id="fileAsrMode" aria-label="辨識引擎">
-            <option value="quality">Kotoba 精準</option>
-            <option value="fast">SenseVoice 快速</option>
+            <option value="quality">辨識 · 自動選擇</option>
+            <option value="fast">辨識 · 快速</option>
           </select>
         </label>
         <label id="fileEncodingWrap" class="row" hidden>
@@ -758,7 +777,7 @@ details.adv-box dl { margin:0; font-size:13px }
       </div>
       <div id="filePreviewWrap" class="file-preview" hidden>
         <table aria-label="翻譯結果" translate="no">
-          <thead><tr><th id="filePreviewTimeCol">時間碼</th><th>原文</th><th>繁體中文</th></tr></thead>
+          <thead><tr><th id="filePreviewTimeCol">時間碼</th><th>原文</th><th>譯文</th></tr></thead>
           <tbody id="filePreviewBody"></tbody>
         </table>
       </div>
@@ -809,6 +828,8 @@ details.adv-box dl { margin:0; font-size:13px }
             <option value="sakura">Sakura 日文（輕小說／即時）</option>
             <option value="galtransl">GalTransl 日文（視覺小說精翻）</option>
             <option value="general">通用多語（英／韓／日／歐語）</option>
+            <option value="index_translate">Index-Translate 多語</option>
+            <option value="streamrevise">Hy-MT3 StreamRevise（即時試用）</option>
           </select>
         </label>
         <label class="prov-field">批次／精翻逾時（秒）
@@ -838,7 +859,7 @@ details.adv-box dl { margin:0; font-size:13px }
   <h2 id="glossaryTitle">術語表（glossary.json）</h2>
   <p style="margin-top:8px;font-size:13px">儲存後立即生效；譯名會優先受保護再進行 OpenCC 台灣繁中轉換。</p>
   <div class="gloss-add">
-    <input id="glossSrc" type="text" placeholder="日文原詞（例：星宮先輩）" lang="ja">
+    <input id="glossSrc" type="text" placeholder="原文詞語（例：星宮先輩）">
     <input id="glossDst" type="text" placeholder="台灣繁中譯名（例：星宮學姊）">
     <button id="glossAdd" class="outline" type="button">新增</button>
   </div>
@@ -860,7 +881,7 @@ details.adv-box dl { margin:0; font-size:13px }
   <h2 id="helpTitle">使用說明</h2>
   <ol>
     <li>從桌面或開始功能表開啟 <strong>PrivateTranslator</strong>（可對圖示按右鍵釘選到工作列）。直接開啟 HTML 只能預覽範例。</li>
-    <li>按「開始收音」，等模型就緒再播放日文影音。切換 Windows 預設輸出裝置後，請停止再重新收音。</li>
+    <li>按「開始收音」，等模型就緒再播放影音。切換 Windows 預設輸出裝置後，請停止再重新收音。</li>
     <li>點選紀錄回看字幕，按「返回即時」看最新一句。右下角系統匣圖示可開關「開機自動啟動」（預設關閉）或顯示／隱藏桌面浮窗。</li>
   </ol>
   <p>主視窗與字幕浮窗共用背景服務，關閉視窗仍會繼續常駐。點選右上角連線狀態可查看系統狀態與進階技術數據。</p>

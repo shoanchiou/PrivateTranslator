@@ -25,6 +25,7 @@ import httpx
 import api as api_mod
 import core.gpu as gpu_mod
 from core.jobs import JobManager, MAX_QUEUED_JOBS
+from core.languages import language_options
 from core.live import LivePipeline
 from core.providers import ProviderProfile
 from core.translator import EndpointMismatchError, Translator
@@ -96,6 +97,10 @@ def _make_isolated_live(prof: ProviderProfile) -> tuple[LivePipeline, SimpleName
     pipe._live_asr_engine = "sensevoice"
     pipe._device_name = "mock"
     pipe._language = "ja"
+    pipe._default_language = "ja"
+    pipe._target_language = "zh-TW"
+    pipe._detected_source_lang = None
+    pipe._session_profile = None
     pipe._run_id = 0
     pipe._seg_event = None
     pipe._translate_event = None
@@ -205,6 +210,15 @@ async def test_s1_and_p3_2_live_start_guards() -> None:
         r_bool_gen = await client.post("/v1/live/start", json={"expected_stop_gen": True})
         assert r_bool_gen.status_code == 400, r_bool_gen.status_code
 
+        r_stop = await client.post("/v1/live/stop")
+        assert r_stop.status_code == 200 and r_stop.json()["instance_id"] == "inst-current"
+        r_status = await client.get("/v1/live/status")
+        assert r_status.json()["instance_id"] == "inst-current"
+        assert r_status.json()["stop_generation"] == r_stop.json()["stop_generation"]
+        with patch.object(pipe_ooo, "set_asr_engine", return_value=pipe_ooo.get_status()):
+            r_engine = await client.post("/v1/live/engine", json={"engine": "nemotron"})
+            assert r_engine.status_code == 200 and r_engine.json()["instance_id"] == "inst-current"
+
         # T2: mixed click_through + persisted style rejected BEFORE writing config.json
         with patch.object(api_mod, "update_config") as mock_upd:
             r_mixed = await client.put("/v1/overlay/prefs", json={"style": "cinema", "click_through": True})
@@ -220,6 +234,22 @@ async def test_s1_and_p3_2_live_start_guards() -> None:
         assert r_err.status_code == 500, r_err.status_code
 
     print("PASS [S1+T2+T3+P3-2-BE] real FakeCapture (1 vs 0), remote sig guard, ASGITransport 413/409/400/500")
+
+
+async def test_nemotron_chinese_streamrevise_start() -> None:
+    assert "zh" in language_options()["live"]["nemotron"]
+    prof = _make_profile("ollama", "local_streamrevise", "http://127.0.0.1:11434", "hy-mt3")
+    prof.prompt_style = "streamrevise"
+    pipe, state = _make_isolated_live(prof)
+    pipe._live_asr_engine = "nemotron"
+    pipe.nemotron_available = lambda: True
+    pipe.translator.resolve_profile = lambda mode, source, target: prof
+    pipe.translator.warmup_live = lambda **kwargs: asyncio.sleep(0)
+    with patch("core.live.LoopbackCapture", pipe._fake_capture_cls):
+        status = await pipe.start(source_lang="zh", target_lang="en")
+    assert status["running"] and state.capture_starts == 1
+    assert (status["source_lang"], status["target_lang"]) == ("zh", "en")
+    print("PASS Nemotron manual Chinese source with StreamRevise")
 
 
 async def test_p3_4_capacity_reservation_and_flush_cancel() -> None:
@@ -554,6 +584,7 @@ def test_minor_fixes() -> None:
 
 def main() -> int:
     asyncio.run(test_s1_and_p3_2_live_start_guards())
+    asyncio.run(test_nemotron_chinese_streamrevise_start())
     asyncio.run(test_p3_4_capacity_reservation_and_flush_cancel())
     test_r3_4_and_s3_win32_rollback_cases()
     test_overlay_and_s4_sync_timeout()

@@ -430,7 +430,7 @@ async function testT1_WebLiveStartStopGenAndInstance() {
   });
   // Missing health.live.stop_generation blocks start even if status had a stale generation
   h.bringOnline({ instance_id: "A", translator: { live_endpoint_sig: "s1", quality_endpoint_sig: "q1" } });
-  h.kernelCallbacks.onStatus({ running: false, starting: false, stop_generation: 1 });
+  h.kernelCallbacks.onStatus({ running: false, starting: false, stop_generation: 1, instance_id: "A" });
   await flush();
   await h.getEl("start").onclick();
   assert.strictEqual(startCalls.length, 0, "must block start when health.live.stop_generation is missing");
@@ -452,6 +452,49 @@ async function testT1_WebLiveStartStopGenAndInstance() {
   }), `must read all 3 fields atomically from health B, got ${JSON.stringify(startCalls[0])}`);
   assert.strictEqual(retries, retriesBefore + 1, "cancelled start must trigger retry/resync");
   console.log("PASS [T1+U1-FE] atomic health snapshot prevents cross-instance stale stop_generation & handles cancelled cleanly");
+}
+
+async function testLiveEngineSwitchAndRestart() {
+  const running = { running: true, starting: false, stop_generation: 6, asr_engine: "sensevoice", instance_id: "A", nemotron_available: true };
+  const stopped = { ...running, running: false, stop_generation: 7 };
+  const restarts = [];
+  let completeSwitch;
+  const h = makeHarness({
+    kernelOverrides: {
+      stop: async () => { h.kernelCallbacks.onStatus(stopped); return stopped; },
+      setLiveEngine: engine => new Promise(resolve => {
+        completeSwitch = () => {
+          const state = { ...stopped, asr_engine: engine };
+          h.kernelCallbacks.onStatus(state);
+          resolve(state);
+        };
+      }),
+      start: async payload => { restarts.push(payload); return { ...stopped, cancelled: payload.expected_stop_gen !== stopped.stop_generation }; }
+    }
+  });
+  h.ctx.Option = function (text, value) { return Object.assign(makeElement("option"), { textContent: text, value }); };
+  h.bringOnline({ instance_id: "A", live: running, translator: { live_endpoint_sig: "s1" } });
+  h.kernelCallbacks.onStatus(running);
+  await flush();
+  const start = h.getEl("start");
+  const engine = h.getEl("liveEngine");
+  await start.onclick();
+  engine.value = "nemotron";
+  const switching = engine.onchange();
+  h.kernelCallbacks.onStatus(stopped);
+  assert.strictEqual(engine.value, "nemotron", "a poll must not undo the choice during the switch");
+  assert.ok(engine.disabled && start.disabled);
+  await start.onclick();
+  assert.strictEqual(restarts.length, 0, "start must wait for the switch response");
+
+  completeSwitch();
+  await switching;
+  await start.onclick();
+  // /health still has the pre-stop generation, but the control responses came from the same instance.
+  assert.strictEqual(restarts.length, 1);
+  assert.strictEqual(restarts[0].expected_stop_gen, 7);
+  assert.strictEqual(restarts[0].expected_instance_id, "A");
+  console.log("PASS live engine switch waits for selection and uses the current stop generation");
 }
 
 async function testP2RetryMergeAndP3_2_6_9() {
@@ -529,6 +572,93 @@ async function testP2RetryMergeAndP3_2_6_9() {
   console.log("PASS [P2+P3-2/6/9+GPU] cloud tags, single-key PUT, retry merge, persistent preview DOM, GPU offload label");
 }
 
+async function testLanguageControls() {
+  const requests = { text: [], live: [], file: [] };
+  const h = makeHarness({
+    kernelOverrides: {
+      translate: async payload => {
+        requests.text.push(payload);
+        return {
+          lines: [{ ja: payload.text, zh_tw: "譯文" }],
+          target_lang: payload.target_lang,
+          detected_source_lang: "en",
+          elapsed_ms: 20
+        };
+      },
+      start: async payload => {
+        requests.live.push(payload);
+        return { running: false, starting: false, cancelled: true };
+      },
+      uploadJob: async (_file, params) => {
+        requests.file.push(params);
+        return { id: "multilingual", status: "queued" };
+      }
+    }
+  });
+  h.bringOnline({
+    instance_id: "languages",
+    live: { stop_generation: 3 },
+    translator: { quality_endpoint_sig: "local-text", live_endpoint_sig: "local-live" },
+    languages: {
+      choices: [
+        { code: "zh-TW", label: "繁體中文（台灣）" },
+        { code: "en", label: "英語" },
+        { code: "ja", label: "日語" },
+        { code: "ko", label: "韓語" },
+        { code: "es", label: "西班牙語" }
+      ],
+      media: ["en", "ja", "ko", "es"],
+      live: { sensevoice: ["en", "ja", "ko"] }
+    }
+  });
+  await flush();
+  assert.equal(h.getEl("trSourceLang").value, "auto");
+  h.getEl("trTargetLang").value = "es";
+  h.getEl("trKeepContext").checked = true;
+  h.getEl("trInput").value = "The meeting starts at eight.";
+  await h.getEl("trSubmit").onclick();
+  assert.equal(requests.text[0].source_lang, "auto");
+  assert.equal(requests.text[0].target_lang, "es");
+  assert.equal(requests.text[0].expected_endpoint_sig, "local-text");
+  assert.match(h.getEl("trStats").textContent, /偵測 · 英語/);
+  h.getEl("trTargetLang").value = "ja";
+  await h.getEl("trSubmit").onclick();
+  assert.equal(requests.text[1].context.length, 0, "changing target clears the active context");
+
+  h.getEl("liveSourceLang").value = "ko";
+  h.getEl("liveTargetLang").value = "en";
+  await h.getEl("start").onclick();
+  assert.equal(requests.live[0].source_lang, "ko");
+  assert.equal(requests.live[0].target_lang, "en");
+  assert.equal(requests.live[0].expected_stop_gen, 3);
+
+  h.kernelCallbacks.onStatus({ running: false, starting: false, asr_engine: "nemotron", nemotron_available: true });
+  h.kernelCallbacks.onHealth({
+    instance_id: "languages",
+    live: { stop_generation: 3, asr_engine: "nemotron" },
+    translator: { quality_endpoint_sig: "local-text", live_endpoint_sig: "local-live", live_prompt_style: "streamrevise" },
+    languages: {
+      choices: ["zh-TW", "zh", "en", "ja", "ko"].map(code => ({ code, label: code })),
+      media: ["zh", "en", "ja", "ko"],
+      live: { nemotron: ["zh", "en", "ja", "ko"] }
+    }
+  });
+  const options = h.getEl("liveSourceLang").children.map(option => option.value);
+  assert.deepStrictEqual(options, ["auto", "zh", "en", "ja"]);
+  h.getEl("liveSourceLang").value = "zh";
+  await h.getEl("start").onclick();
+  assert.equal(requests.live[1].source_lang, "zh");
+
+  h.getEl("fileInput").files = [{ name: "mixed.wav", size: 100, lastModified: 1 }];
+  h.getEl("fileInput").onchange();
+  h.getEl("fileTargetLang").value = "ja";
+  await h.getEl("fileStart").onclick();
+  assert.equal(requests.file[0].source_lang, "auto");
+  assert.equal(requests.file[0].target_lang, "ja");
+  assert.equal(requests.file[0].expected_endpoint_sig, "local-text");
+  console.log("PASS language controls preserve endpoint guards and keep text context by language pair");
+}
+
 module.exports = { makeHarness, flush, makeWinDir };
 
 if (require.main === module) (async () => {
@@ -536,7 +666,9 @@ if (require.main === module) (async () => {
   await testR3_2_StaleInstanceInvalidation();
   await testR3_3_TimeoutReconcileStatusClassification();
   await testT1_WebLiveStartStopGenAndInstance();
+  await testLiveEngineSwitchAndRestart();
   await testP2RetryMergeAndP3_2_6_9();
+  await testLanguageControls();
   console.log("ALL PHASE 3 FRONTEND REGRESSION TESTS PASSED");
 })().catch(err => {
   console.error("FAIL:", err);
